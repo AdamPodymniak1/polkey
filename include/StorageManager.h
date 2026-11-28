@@ -8,6 +8,9 @@ void deriveStorageKey(const String &pin);
 void clearStorageKey();
 bool upgradeVaultKdf(const String &pin);
 bool rekeyVaultForNewPin(const String &newPin);
+enum PinChangeResult { PIN_CHANGE_OK, PIN_CHANGE_TOO_SHORT, PIN_CHANGE_VAULT_NOT_MIGRATED, PIN_CHANGE_FAILED };
+PinChangeResult changePinFromHash(const uint8_t oldPinHash16[16], const String &newPin);
+bool pinMatchesForcedChange(const uint8_t oldPinHash16[16], const String &newPin);
 
 bool initStorage();
 String hashPin(const String &pin);
@@ -26,10 +29,8 @@ String getPasswordFromStorage(const String &website, const String &login);
 bool deletePassword(const String &website, const String &login);
 void listPasswords();
 void showStorageInfo();
-bool deletePin();
 void clearAllStoredPasswords();
 
-bool isPasskeyExists(const String &credentialIdHex);
 bool savePasskeyRecord(const String &credentialIdHex, const String &rpId, const String &userIdHex, const String &userName, const String &privateKeyHex, int algId);
 bool savePasskeyRecord(const String &credentialIdHex, const String &rpId, const String &userIdHex, const String &userName, const String &privateKeyHex, int algId, int credProtect, const String &largeBlobKeyHex);
 bool savePasskeyRecord(const String &credentialIdHex, const String &rpId, const String &userIdHex, const String &userName, const String &privateKeyHex, int algId, int credProtect, const String &largeBlobKeyHex, const String &credBlobHex);
@@ -41,11 +42,11 @@ String findCredentialIdByRpAndUser(const String &rpId, const String &userIdHex);
 bool getLargeBlobArray(uint8_t **outData, size_t &outLen);
 bool setLargeBlobArray(const uint8_t *data, size_t len);
 
-size_t getBinaryCredentialId(const String &rpId, const String &userIdHex, uint8_t *outBuffer, size_t maxOutLen);
+std::vector<uint8_t> getAllBioTemplateIds();
+bool saveBioTemplateName(uint8_t templateId, const String &friendlyName);
 
 void listFidoWebsites();
 bool deleteFidoWebsite(const String &rpId);
-String getFidoWebsiteInfo(const String &rpId);
 
 void saveTotpSecret(const String &name, const String &secret);
 String getTotpSecret(const String &name);
@@ -81,7 +82,6 @@ void incrementFailedUvAttempts();
 void resetFailedUvAttempts();
 void incrementFailedFidoPinAttempts();
 void resetFailedFidoPinAttempts();
-bool verifyFidoPinInternal(const String& pin);
 
 bool isAttestationProvisioned();
 bool loadAttestationCertChain(uint8_t* buf, size_t bufCap, size_t* outLen);

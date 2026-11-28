@@ -38,8 +38,8 @@ storage: test_storage
 
 legacy/src/StorageManager.cpp:
 	mkdir -p legacy/src legacy/include
-	git show HEAD:src/StorageManager.cpp > legacy/src/StorageManager.cpp
-	git show HEAD:include/StorageManager.h > legacy/include/StorageManager.h
+	git show c600ca1:src/StorageManager.cpp > legacy/src/StorageManager.cpp
+	git show c600ca1:include/StorageManager.h > legacy/include/StorageManager.h
 
 test_storage_legacy: $(STORAGE_SRC) legacy/src/StorageManager.cpp
 	$(CXX) -std=c++17 -g -O1 -Wno-attributes -DLEGACY_STORAGE -Ilegacy/include -Ishim -I../../include $(STORAGE_FLAGS) $(STORAGE_SRC) legacy/src/StorageManager.cpp -o $@ -lcrypto

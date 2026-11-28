@@ -13,7 +13,8 @@ extern HardwareSerial mySerial;
 extern Adafruit_Fingerprint finger;
 
 void initFingerprintSensor();
-bool enrollFingerprint(uint8_t id);
+bool enrollFingerprint(String &errorOut);
+uint8_t findFreeFingerprintSlot();
 void updateFingerprintAsync();
 void deleteAllFingerprints();
 void setFingerprintLed(bool on);

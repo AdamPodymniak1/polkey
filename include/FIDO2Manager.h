@@ -26,7 +26,7 @@
 
 uint32_t loadPersistedSignCount();
 void savePersistedSignCount(uint32_t count);
-bool fidoVerifyFingerprint(bool allowUnenrolled = false);
+bool fidoVerifyFingerprint(bool allowUnenrolled = false, bool presenceWhenBlocked = false);
 
 extern const uint8_t fido_report_descriptor[34];
 

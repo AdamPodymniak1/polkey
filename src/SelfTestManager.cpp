@@ -111,7 +111,7 @@ bool testDisplaySubsystem() {
     showDisplayMessage(1, "TEST", "", 300);
     showDisplayMessage(1, "TEST", "", 300);
 
-    printTestResult("Hardware: LovyanGFX Panel Rendering Pipeline", true);
+    printTestResult("Hardware: OLED Rendering Pipeline", true);
     return true;
 }
 
@@ -137,7 +137,7 @@ bool testFingerprintSubsystem() {
 #endif
 }
 
-void runFullSystemDiagnostics() {
+int runFullSystemDiagnostics() {
     Serial.println("\n====================================================");
     Serial.println("[DIAGNOSTICS] INITIATING FULL HARDWARE & SOFTWARE TESTS");
     Serial.println("====================================================");
@@ -154,7 +154,8 @@ void runFullSystemDiagnostics() {
     Serial.println("====================================================");
     Serial.print("[DIAGNOSTICS COMPLETE] SUBSYSTEM SUITES PASSED: ");
     Serial.print(totalTestsPassed);
-    Serial.println("/4");
+    Serial.print("/");
+    Serial.println(DIAGNOSTIC_SUITE_COUNT);
     Serial.println("====================================================\n");
 
     if (authenticated) {
@@ -162,4 +163,5 @@ void runFullSystemDiagnostics() {
     } else {
         showDisplayMessage(1, "Awaiting Auth", "", 0);
     }
+    return totalTestsPassed;
 }

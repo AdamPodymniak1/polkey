@@ -1,4 +1,5 @@
 #pragma once
 
 // Runs the onboard diagnostic suite from the serial CLI.
-void runFullSystemDiagnostics();
+const int DIAGNOSTIC_SUITE_COUNT = 4;
+int runFullSystemDiagnostics();

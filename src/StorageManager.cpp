@@ -14,26 +14,6 @@
 static byte storageKey[32] = {0};
 static bool isStorageKeyLoaded = false;
 
-static String readSpiffsString(File &file) {
-    uint16_t len;
-    if (file.read((uint8_t*)&len, 2) != 2) return "";
-    if (len == 0) return "";
-    if ((size_t)len > (size_t)file.available()) {
-        file.seek(0, SeekEnd);
-        return "";
-    }
-    char* buf = (char*)calloc((size_t)len + 1, 1);
-    if (!buf) return "";
-    if (file.read((uint8_t*)buf, len) != (size_t)len) {
-        free(buf);
-        file.seek(0, SeekEnd);
-        return "";
-    }
-    String res(buf);
-    free(buf);
-    return res;
-}
-
 static bool readPayloadString(File &file, uint16_t len, String &out) {
     out = "";
     if (len == 0) return true;
@@ -258,14 +238,32 @@ static bool nvsSetU8(const char *key, uint8_t value) {
     return ok;
 }
 
-static bool commitVaultSalt(const uint8_t salt[16]) {
+static bool loadVaultV2(uint8_t salt[16], uint8_t &pending) {
+    uint8_t blob[17];
+    if (!nvsLoadBlob("vault_v2", blob, sizeof(blob))) return false;
+    if (salt) memcpy(salt, blob, 16);
+    pending = blob[16];
+    return true;
+}
+
+static bool storeVaultV2(const uint8_t salt[16], uint8_t pending) {
+    uint8_t blob[17];
+    memcpy(blob, salt, 16);
+    blob[16] = pending;
     nvs_handle_t h;
     if (nvs_open("storage", NVS_READWRITE, &h) != ESP_OK) return false;
-    bool ok = nvs_set_blob(h, "vault_salt", salt, 16) == ESP_OK &&
-              nvs_set_u8(h, "vault_mig", 1) == ESP_OK &&
-              nvs_commit(h) == ESP_OK;
+    bool ok = nvs_set_blob(h, "vault_v2", blob, sizeof(blob)) == ESP_OK && nvs_commit(h) == ESP_OK;
     nvs_close(h);
     return ok;
+}
+
+static void eraseLegacyVaultSalt() {
+    nvs_handle_t h;
+    if (nvs_open("storage", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_erase_key(h, "vault_salt");
+    nvs_erase_key(h, "vault_mig");
+    nvs_commit(h);
+    nvs_close(h);
 }
 
 static void clearVaultSalt() {
@@ -273,6 +271,7 @@ static void clearVaultSalt() {
     if (nvs_open("storage", NVS_READWRITE, &h) != ESP_OK) return;
     nvs_erase_key(h, "vault_salt");
     nvs_erase_key(h, "vault_mig");
+    nvs_erase_key(h, "vault_v2");
     nvs_commit(h);
     nvs_close(h);
 }
@@ -290,9 +289,21 @@ static void deriveKeyWithSalt(const String &pin, const uint8_t *salt, size_t sal
     );
 }
 
+static void pinPrehash(const String &pin, uint8_t out16[16]);
+
+static void deriveVaultKey(const uint8_t pre16[16], const uint8_t salt[16], byte *out) {
+    mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256, pre16, 16, salt, 16, KDF_ITERATIONS, 32, out);
+}
+
 void deriveStorageKey(const String &pin) {
     uint8_t salt[16];
-    if (loadVaultSalt(salt)) {
+    uint8_t pending = 0;
+    if (loadVaultV2(salt, pending)) {
+        uint8_t pre[16];
+        pinPrehash(pin, pre);
+        deriveVaultKey(pre, salt, storageKey);
+        secureZero(pre, 16);
+    } else if (loadVaultSalt(salt)) {
         deriveKeyWithSalt(pin, salt, 16, storageKey);
     } else {
         deriveKeyWithSalt(pin, (const uint8_t *)VAULT_LEGACY_SALT, strlen(VAULT_LEGACY_SALT), storageKey);
@@ -343,78 +354,154 @@ static bool rekeyJsonFile(const char *path, const char *tmpPath, const byte *old
     return true;
 }
 
-static void finalizeVaultRekeyLocked() {
-    if (SPIFFS.exists("/passwords.tmp")) {
-        SPIFFS.remove("/passwords.json");
-        SPIFFS.rename("/passwords.tmp", "/passwords.json");
-    }
-    if (SPIFFS.exists("/totp.tmp")) {
-        SPIFFS.remove("/totp.json");
-        SPIFFS.rename("/totp.tmp", "/totp.json");
-    }
+static void replaceFileLocked(const char *tmpPath, const char *path) {
+    if (!SPIFFS.exists(tmpPath)) return;
+    SPIFFS.remove(path);
+    SPIFFS.rename(tmpPath, path);
 }
 
-static bool rekeyVault(const byte *oldKey, const byte *newKey, const uint8_t newSalt[16]) {
-    xSemaphoreTake(storageMutex, portMAX_DELAY);
+static void finalizeVaultRekeyLocked() {
+    replaceFileLocked("/passwords.tmp", "/passwords.json");
+    replaceFileLocked("/totp.tmp", "/totp.json");
+    replaceFileLocked("/pin.tmp", "/pin.txt");
+}
+
+static void removeVaultTmpLocked() {
     SPIFFS.remove("/passwords.tmp");
     SPIFFS.remove("/totp.tmp");
+    SPIFFS.remove("/pin.tmp");
+}
+
+static bool writePinTmpLocked(const String &record) {
+    File file = SPIFFS.open("/pin.tmp", "w");
+    if (!file) return false;
+    size_t written = file.print(record);
+    file.close();
+    return written == record.length();
+}
+
+static bool rekeyVault(const byte *oldKey, const byte *newKey, const uint8_t newSalt[16], const String &pinRecord) {
+    xSemaphoreTake(storageMutex, portMAX_DELAY);
+    removeVaultTmpLocked();
     bool ok = rekeyJsonFile("/passwords.json", "/passwords.tmp", oldKey, newKey, 2) &&
               rekeyJsonFile("/totp.json", "/totp.tmp", oldKey, newKey, 1);
-    if (ok) ok = commitVaultSalt(newSalt);
+    if (ok && pinRecord.length() > 0) ok = writePinTmpLocked(pinRecord);
+    if (ok) ok = storeVaultV2(newSalt, 1);
     if (!ok) {
-        SPIFFS.remove("/passwords.tmp");
-        SPIFFS.remove("/totp.tmp");
+        removeVaultTmpLocked();
         xSemaphoreGive(storageMutex);
         return false;
     }
     finalizeVaultRekeyLocked();
-    nvsSetU8("vault_mig", 0);
+    storeVaultV2(newSalt, 0);
+    eraseLegacyVaultSalt();
     xSemaphoreGive(storageMutex);
     return true;
 }
 
 static void recoverVaultRekeyLocked() {
-    uint8_t mig = 0;
-    nvsGetU8("vault_mig", mig);
-    if (mig == 1) {
+    uint8_t salt[16];
+    uint8_t pending = 0;
+    bool haveV2 = loadVaultV2(salt, pending);
+    uint8_t legacyPending = 0;
+    nvsGetU8("vault_mig", legacyPending);
+    if (haveV2 && pending == 1) {
+        finalizeVaultRekeyLocked();
+        storeVaultV2(salt, 0);
+        eraseLegacyVaultSalt();
+    } else if (!haveV2 && legacyPending == 1) {
         finalizeVaultRekeyLocked();
         nvsSetU8("vault_mig", 0);
     } else {
-        SPIFFS.remove("/passwords.tmp");
-        SPIFFS.remove("/totp.tmp");
+        removeVaultTmpLocked();
     }
 }
 
 bool upgradeVaultKdf(const String &pin) {
     if (!isStorageKeyLoaded) return false;
-    uint8_t existing[16];
-    if (loadVaultSalt(existing)) return true;
+    uint8_t salt[16];
+    uint8_t pending = 0;
+    if (loadVaultV2(salt, pending)) return true;
+    esp_fill_random(salt, 16);
+    uint8_t pre[16];
+    pinPrehash(pin, pre);
+    byte newKey[32];
+    deriveVaultKey(pre, salt, newKey);
+    secureZero(pre, 16);
+    bool ok = rekeyVault(storageKey, newKey, salt, String(""));
+    if (ok) memcpy(storageKey, newKey, 32);
+    secureZero(newKey, 32);
+    return ok;
+}
+
+static String makePinRecord(const uint8_t pre16[16]);
+
+static bool vaultFileHasEntries(const char *path) {
+    xSemaphoreTake(storageMutex, portMAX_DELAY);
+    bool entries = false;
+    if (SPIFFS.exists(path)) {
+        File file = SPIFFS.open(path, "r");
+        if (!file) {
+            entries = true;
+        } else {
+            JsonDocument doc;
+            DeserializationError err = deserializeJson(doc, file);
+            file.close();
+            entries = err != DeserializationError::Ok || doc.as<JsonObject>().size() > 0;
+        }
+    }
+    xSemaphoreGive(storageMutex);
+    return entries;
+}
+
+static bool commitPinChange(const byte *oldKey, const uint8_t newPre16[16]) {
     uint8_t salt[16];
     esp_fill_random(salt, 16);
     byte newKey[32];
-    deriveKeyWithSalt(pin, salt, 16, newKey);
-    if (!rekeyVault(storageKey, newKey, salt)) {
-        secureZero(newKey, 32);
-        return false;
+    deriveVaultKey(newPre16, salt, newKey);
+    bool ok = rekeyVault(oldKey, newKey, salt, makePinRecord(newPre16));
+    if (ok) {
+        if (isStorageKeyLoaded) memcpy(storageKey, newKey, 32);
+        setForcePinChange(false);
     }
-    memcpy(storageKey, newKey, 32);
     secureZero(newKey, 32);
-    return true;
+    return ok;
 }
 
 bool rekeyVaultForNewPin(const String &newPin) {
-    if (!isStorageKeyLoaded) return false;
+    if (!isStorageKeyLoaded || newPin.length() < getMinPinLength()) return false;
+    uint8_t newPre[16];
+    pinPrehash(newPin, newPre);
+    bool ok = commitPinChange(storageKey, newPre);
+    secureZero(newPre, 16);
+    return ok;
+}
+
+PinChangeResult changePinFromHash(const uint8_t oldPinHash16[16], const String &newPin) {
+    if (newPin.length() < getMinPinLength()) return PIN_CHANGE_TOO_SHORT;
     uint8_t salt[16];
-    esp_fill_random(salt, 16);
-    byte newKey[32];
-    deriveKeyWithSalt(newPin, salt, 16, newKey);
-    if (!rekeyVault(storageKey, newKey, salt)) {
-        secureZero(newKey, 32);
-        return false;
+    uint8_t pending = 0;
+    bool haveV2 = loadVaultV2(salt, pending);
+    if (!haveV2 && (vaultFileHasEntries("/passwords.json") || vaultFileHasEntries("/totp.json"))) {
+        return PIN_CHANGE_VAULT_NOT_MIGRATED;
     }
-    memcpy(storageKey, newKey, 32);
-    secureZero(newKey, 32);
-    return true;
+    byte oldKey[32] = {0};
+    if (haveV2) deriveVaultKey(oldPinHash16, salt, oldKey);
+    uint8_t newPre[16];
+    pinPrehash(newPin, newPre);
+    bool ok = commitPinChange(oldKey, newPre);
+    secureZero(newPre, 16);
+    secureZero(oldKey, 32);
+    return ok ? PIN_CHANGE_OK : PIN_CHANGE_FAILED;
+}
+
+bool pinMatchesForcedChange(const uint8_t oldPinHash16[16], const String &newPin) {
+    if (!getForcePinChange()) return false;
+    uint8_t newPre[16];
+    pinPrehash(newPin, newPre);
+    bool same = constantTimeEqual(newPre, oldPinHash16, 16);
+    secureZero(newPre, 16);
+    return same;
 }
 
 void clearStorageKey() {
@@ -585,6 +672,7 @@ bool createPin(const String &pin) {
         file.close();
     }
     xSemaphoreGive(storageMutex);
+    setForcePinChange(false);
     return true;
 }
 
@@ -634,6 +722,7 @@ void factoryResetSystem() {
     SPIFFS.remove("/passwords.tmp");
     SPIFFS.remove("/totp.tmp");
     SPIFFS.remove("/pin.txt");
+    SPIFFS.remove("/pin.tmp");
     SPIFFS.remove("/failures.txt");
     SPIFFS.remove("/crypto_alg.txt");
     SPIFFS.remove("/largeblob.bin");
@@ -691,14 +780,6 @@ bool setLargeBlobArray(const uint8_t* data, size_t len) {
     return written == len;
 }
 
-bool deletePin() {
-    if (isPinSet()) {
-        factoryResetSystem();
-        return true;
-    }
-    return false;
-}
-
 bool verifyPin(const String &pin) {
     String storedHash = readPinFile();
     if (storedHash.length() == 0) return false;
@@ -712,6 +793,7 @@ bool verifyPin(const String &pin) {
 
     if (m != PIN_NO) {
         resetFailedPinAttempts();
+        resetFailedUvAttempts();
         return true;
     } else {
         incrementFailedPinAttempts();
@@ -1004,28 +1086,6 @@ void clearAllStoredPasswords() {
     CommsManager::sendEvent("STORAGE", "PURGE_COMPLETE");
 }
 
-bool isPasskeyExists(const String &credentialIdHex) {
-    xSemaphoreTake(storageMutex, portMAX_DELAY);
-    File file = SPIFFS.open("/passkeys.bin", "r");
-    if (!file) {
-        xSemaphoreGive(storageMutex);
-        return false;
-    }
-    bool found = false;
-    while (file.available()) {
-        PasskeyFrame f;
-        if (!readPasskeyFrame(file, f)) break;
-        file.seek(f.payLen, SeekCur);
-        if (f.status == 1 && f.cid == credentialIdHex) {
-            found = true;
-            break;
-        }
-    }
-    file.close();
-    xSemaphoreGive(storageMutex);
-    return found;
-}
-
 bool savePasskeyRecord(const String &credentialIdHex, const String &rpId, const String &userIdHex, const String &userName, const String &privateKeyHex, int algId, int credProtect, const String &largeBlobKeyHex, const String &credBlobHex) {
     byte fidoKey[32];
     getFidoHardwareKey(fidoKey);
@@ -1170,19 +1230,6 @@ String findCredentialIdByRpAndUser(const String &rpId, const String &userIdHex) 
     return foundCid;
 }
 
-size_t getBinaryCredentialId(const String &rpId, const String &userIdHex, uint8_t* outBuffer, size_t maxOutLen) {
-    String credentialIdHex = findCredentialIdByRpAndUser(rpId, userIdHex);
-    if (credentialIdHex.length() == 0) {
-        return 0;
-    }
-    size_t binIdLen = credentialIdHex.length() / 2;
-    if (binIdLen > maxOutLen) {
-        return 0;
-    }
-    fromHex(credentialIdHex, outBuffer, binIdLen);
-    return binIdLen;
-}
-
 static const size_t MAX_DISCOVERABLE_CREDENTIALS = 1000;
 
 void listFidoWebsites() {
@@ -1257,38 +1304,6 @@ bool deleteFidoWebsite(const String &rpId) {
     bool ok = deletedAny && replacePasskeyFile(kept);
     xSemaphoreGive(storageMutex);
     return ok;
-}
-
-String getFidoWebsiteInfo(const String &rpId) {
-    byte fidoKey[32];
-    getFidoHardwareKey(fidoKey);
-    xSemaphoreTake(storageMutex, portMAX_DELAY);
-    File file = SPIFFS.open("/passkeys.bin", "r");
-    if (!file) {
-        xSemaphoreGive(storageMutex);
-        return "";
-    }
-
-    String result = "";
-    while (file.available()) {
-        PasskeyFrame f;
-        if (!readPasskeyFrame(file, f)) break;
-        if (f.status == 1 && f.rp == rpId) {
-            String encryptedPayload;
-            if (readPayloadString(file, f.payLen, encryptedPayload)) {
-                String decryptedPayload = decryptStoragePayload(encryptedPayload, fidoKey);
-                PasskeyPayload rec;
-                if (decryptedPayload != "" && parsePasskeyPayload(decryptedPayload, rec)) {
-                    result += rec.userName + " | CRED_ID:" + f.cid + "\n";
-                }
-            }
-        } else {
-            file.seek(f.payLen, SeekCur);
-        }
-    }
-    file.close();
-    xSemaphoreGive(storageMutex);
-    return result;
 }
 
 void saveTotpSecret(const String &name, const String &secret) {
@@ -1536,7 +1551,6 @@ bool importVaultPlaintext(JsonDocument &in, bool overwrite, uint32_t &importedCo
     return true;
 }
 
-static const uint8_t MAX_BIO_TEMPLATES = 127;
 
 std::vector<uint8_t> getAllBioTemplateIds() {
     std::vector<uint8_t> ids;
@@ -1560,18 +1574,6 @@ std::vector<uint8_t> getAllBioTemplateIds() {
 
 int getBioTemplateCount() {
     return (int)getAllBioTemplateIds().size();
-}
-
-uint8_t findFreeBioTemplateSlot() {
-    std::vector<uint8_t> used = getAllBioTemplateIds();
-    for (uint8_t id = 1; id < MAX_BIO_TEMPLATES; id++) {
-        bool taken = false;
-        for (uint8_t u : used) {
-            if (u == id) { taken = true; break; }
-        }
-        if (!taken) return id;
-    }
-    return 0;
 }
 
 bool saveBioTemplateName(uint8_t templateId, const String &friendlyName) {
@@ -1682,6 +1684,7 @@ void resetFido2System() {
     SPIFFS.remove("/passwords.tmp");
     SPIFFS.remove("/totp.tmp");
     SPIFFS.remove("/pin.txt");
+    SPIFFS.remove("/pin.tmp");
     SPIFFS.remove("/failures.txt");
     SPIFFS.remove("/crypto_alg.txt");
     SPIFFS.remove("/fido_uv_fail.txt");
@@ -2196,22 +2199,11 @@ void resetFailedFidoPinAttempts() {
     resetFailedPinAttempts();
 }
 
-bool verifyFidoPinInternal(const String& pin) {
-    if (!isPinSet()) return false;
-    String stored = readPinFile();
-    uint8_t pre[16];
-    pinPrehash(pin, pre);
-    String legacyFull = hashPin(pin);
-    PinMatch m = matchPinRecord(stored, pre, &legacyFull);
-    if (m == PIN_OK_LEGACY) upgradePinRecord(pre);
-    secureZero(pre, 16);
-    return m != PIN_NO;
-}
-
 bool verifyFidoPinHashInternal(const uint8_t pinHash16[16]) {
     if (!isPinSet()) return false;
     String stored = readPinFile();
     PinMatch m = matchPinRecord(stored, pinHash16, nullptr);
     if (m == PIN_OK_LEGACY) upgradePinRecord(pinHash16);
+    if (m != PIN_NO) resetFailedUvAttempts();
     return m != PIN_NO;
 }

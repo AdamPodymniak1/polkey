@@ -4,7 +4,6 @@
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
-#include <freertos/queue.h>
 
 #include "FeatureConfig.h"
 
@@ -30,13 +29,6 @@ enum SystemState {
     STATE_AWAITING_CRYPTO_ALG
 };
 
-struct CryptoRequest {
-    uint32_t channel;
-    uint8_t cmd;
-    uint16_t len;
-    uint8_t data[1024];
-};
-
 extern SystemState currentCommandState;
 extern String pendingWebsite;
 extern String pendingLogin;
@@ -47,7 +39,6 @@ extern String pendingPasswordToSave;
 extern SemaphoreHandle_t displayMutex;
 extern SemaphoreHandle_t fingerprintMutex;
 extern SemaphoreHandle_t storageMutex;
-extern QueueHandle_t cryptoQueue;
 
 extern int defaultCryptoAlg;
 extern uint16_t lastConfidenceScore;

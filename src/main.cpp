@@ -12,6 +12,7 @@
 #include "BackupManager.h"
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
+#include "bootloader_random.h"
 #include "USB.h"
 #include "USBCDC.h"
 
@@ -26,6 +27,13 @@ void fidoTask(void *pvParameters) {
         FidoHID.poll();
         vTaskDelay(10 / portTICK_PERIOD_MS);
     }
+}
+
+static TaskHandle_t fidoTaskHandle = NULL;
+
+static void startFidoTask() {
+    if (fidoTaskHandle != NULL) return;
+    xTaskCreatePinnedToCore(fidoTask, "FidoTask", 32768, NULL, 2, &fidoTaskHandle, 0);
 }
 
 void cliTask(void *pvParameters) {
@@ -104,11 +112,18 @@ void cliTask(void *pvParameters) {
                         deriveStorageKey(pinInput);
                         upgradeVaultKdf(pinInput);
                         showDisplayMessage(1, "ACCESS GRANTED", "", 0);
-                        CommsManager::sendEvent("SECURITY", "PIN_OK");
+                        JsonDocument data;
+                        data["pin_change_required"] = getForcePinChange();
+                        CommsManager::sendEvent("SECURITY", "PIN_OK", &data);
                     }
                 } else {
                     CommsManager::sendError("AUTH", "PIN_REQ");
                 }
+                continue;
+            }
+
+            if (getForcePinChange() && cmd != "UPDATE_PIN" && cmd != "update_pin" && cmd != "FACTORY_RESET" && cmd != "help") {
+                CommsManager::sendError("AUTH", "PIN_CHANGE_REQ");
                 continue;
             }
 
@@ -136,7 +151,7 @@ void cliTask(void *pvParameters) {
 #endif
                 cmds.add("SET_CRYPTO_ALG");
 #if HAS_FINGERPRINT
-                cmds.add("ENROLL_FINGERPRINT");
+                cmds.add("ENROLL_FINGER");
 #endif
                 cmds.add("FACTORY_RESET");
                 cmds.add("UPDATE_PIN");
@@ -272,10 +287,10 @@ void cliTask(void *pvParameters) {
                 clearAllStoredPasswords();
             }
             else if (cmd == "RUN_DIAGNOSTICS") {
-                runFullSystemDiagnostics();
+                int passed = runFullSystemDiagnostics();
                 JsonDocument data;
-                data["passed"] = 4;
-                data["total"] = 4;
+                data["passed"] = passed;
+                data["total"] = DIAGNOSTIC_SUITE_COUNT;
                 CommsManager::sendEvent("SYS", "DIAGNOSTICS_COMPLETE", &data);
             }
             else if (cmd == "UPDATE_SETTINGS" || cmd == "SET_CRYPTO_ALG") {
@@ -318,11 +333,11 @@ void cliTask(void *pvParameters) {
 #endif
 #if HAS_FINGERPRINT
             else if (cmd == "ENROLL_FINGER") {
-                uint8_t id = req["id"] | 1;
-                if (enrollFingerprint(id)) {
+                String err;
+                if (enrollFingerprint(err)) {
                     CommsManager::sendEvent("AUTH", "FINGERPRINT_ENROLLED");
                 } else {
-                    CommsManager::sendError("AUTH", "ENROLL_FAILED");
+                    CommsManager::sendError("AUTH", "ENROLL_FAILED", err);
                 }
             }
 #endif
@@ -332,6 +347,8 @@ void cliTask(void *pvParameters) {
                 String certHex = req["cert"] | "";
                 String err;
                 if (provisionAttestationFromHex(privHex, certHex, err)) {
+                    startFidoTask();
+                    showDisplayMessage(1, "PROVISIONED", "", 0);
                     CommsManager::sendEvent("FIDO2", "ATTESTATION_PROVISIONED");
                 } else {
                     CommsManager::sendError("FIDO2", "PROVISION_FAILED", err);
@@ -403,12 +420,12 @@ void cliTask(void *pvParameters) {
                 if (verifyPin(currentPin)) {
                     if (newPin.length() < getMinPinLength()) {
                         CommsManager::sendError("AUTH", "PIN_TOO_SHORT");
-                    } else if (!rekeyVaultForNewPin(newPin)) {
-                        CommsManager::sendError("AUTH", "REKEY_FAILED");
-                    } else if (createPin(newPin)) {
+                    } else if (getForcePinChange() && newPin == currentPin) {
+                        CommsManager::sendError("AUTH", "PIN_UNCHANGED");
+                    } else if (rekeyVaultForNewPin(newPin)) {
                         CommsManager::sendEvent("AUTH", "PIN_UPDATED");
                     } else {
-                        CommsManager::sendError("AUTH", "PIN_TOO_SHORT");
+                        CommsManager::sendError("AUTH", "REKEY_FAILED");
                     }
                 }
             }
@@ -424,11 +441,11 @@ void cliTask(void *pvParameters) {
 void setup() {
     WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
 
+    bootloader_random_enable();
+
     displayMutex = xSemaphoreCreateMutex();
     fingerprintMutex = xSemaphoreCreateMutex();
     storageMutex = xSemaphoreCreateMutex();
-    
-    cryptoQueue = xQueueCreate(2, sizeof(CryptoRequest));
 
 #if FEATURE_OLED
     xSemaphoreTake(displayMutex, portMAX_DELAY);
@@ -442,13 +459,16 @@ void setup() {
     Serial.begin(115200);
     FidoHID.begin();
 
-    if (!isBatchAttestationAvailable()) {
+    bool provisioned = isBatchAttestationAvailable();
+#ifndef ALLOW_ATTESTATION_PROVISIONING_CMD
+    if (!provisioned) {
         Serial.println("[SYS:FATAL] No FIDO2 attestation identity provisioned. Refusing to boot.");
         showDisplayMessage(2, "PROVISIONING", "REQUIRED", 0, true);
         while (1) {
             vTaskDelay(1000 / portTICK_PERIOD_MS);
         }
     }
+#endif
 
     USB.begin();
 
@@ -458,11 +478,15 @@ void setup() {
         return;
     }
     initFingerprintSensor();
-    showDisplayMessage(1, "AWAITING AUTH", "", 0);
+    if (provisioned) {
+        showDisplayMessage(1, "AWAITING AUTH", "", 0);
+    } else {
+        showDisplayMessage(2, "PROVISIONING", "REQUIRED", 0, true);
+    }
 
     defaultCryptoAlg = loadDefaultCryptoAlg();
 
-    xTaskCreatePinnedToCore(fidoTask, "FidoTask", 32768, NULL, 2, NULL, 0);
+    if (provisioned) startFidoTask();
     xTaskCreatePinnedToCore(cliTask, "CliTask", 8192, NULL, 1, NULL, 1);
 }
 

@@ -5,6 +5,7 @@
 #include "StorageManager.h"
 #include "CommsManager.h"
 #include <ArduinoJson.h>
+#include <vector>
 
 HardwareSerial mySerial(1);
 Adafruit_Fingerprint finger = Adafruit_Fingerprint(&mySerial);
@@ -163,102 +164,109 @@ void initFingerprintSensor() {
 #endif
 }
 
-bool enrollFingerprint(uint8_t id) {
+uint8_t findFreeFingerprintSlot() {
 #if AUTH_BUTTON_ONLY
-    showDisplayMessage(1, "Press Button 1", "", 0);
-
-    while(digitalRead(AUTH_BUTTON_PIN) == HIGH) { vTaskDelay(50 / portTICK_PERIOD_MS); }
-    while(digitalRead(AUTH_BUTTON_PIN) == LOW) { vTaskDelay(50 / portTICK_PERIOD_MS); }
-
-    showDisplayMessage(1, "Press Button 2", "", 0);
-
-    while(digitalRead(AUTH_BUTTON_PIN) == HIGH) { vTaskDelay(50 / portTICK_PERIOD_MS); }
-    while(digitalRead(AUTH_BUTTON_PIN) == LOW) { vTaskDelay(50 / portTICK_PERIOD_MS); }
-
-    showDisplayMessage(1, "STORED OK", "", 2000);
-    return true;
+    return 0;
 #else
-    setFingerprintLed(true);
+    if (!fingerprintPowerOn()) return 0;
     xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
-    finger.emptyDatabase();
+    uint16_t capacity = (finger.getParameters() == FINGERPRINT_OK) ? finger.capacity : 127;
     xSemaphoreGive(fingerprintMutex);
-    invalidateFingerprintCount();
+    if (capacity == 0 || capacity > 127) capacity = 127;
 
-    int p = -1;
-
-    showDisplayMessage(1, "Place finger", "", 0);
-
-    while (p != FINGERPRINT_OK) {
+    std::vector<uint8_t> named = getAllBioTemplateIds();
+    std::vector<uint8_t> unnamed;
+    for (uint16_t id = 1; id < capacity; id++) {
+        bool known = false;
+        for (uint8_t used : named) {
+            if (used == id) { known = true; break; }
+        }
+        if (known) continue;
         xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
-        p = finger.getImage();
+        uint8_t rc = finger.loadModel(id);
         xSemaphoreGive(fingerprintMutex);
         fingerprintKeepAlive();
-        if (p != FINGERPRINT_OK) {
-            vTaskDelay(50 / portTICK_PERIOD_MS);
+        if (rc == FINGERPRINT_PACKETRECIEVEERR || rc == FINGERPRINT_BADPACKET || rc == FINGERPRINT_TIMEOUT) return 0;
+        if (rc == FINGERPRINT_OK) {
+            unnamed.push_back((uint8_t)id);
+            continue;
         }
+        for (uint8_t found : unnamed) saveBioTemplateName(found, "Finger " + String(found));
+        return (uint8_t)id;
     }
+    return 0;
+#endif
+}
 
-    xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
-    p = finger.image2Tz(1);
-    xSemaphoreGive(fingerprintMutex);
-    if (p != FINGERPRINT_OK) {
-        setFingerprintLed(false);
-        return false;
+#if !AUTH_BUTTON_ONLY
+static const unsigned long ENROLL_STEP_TIMEOUT_MS = 15000;
+
+static bool waitForSensorState(uint8_t wanted) {
+    unsigned long start = millis();
+    while (millis() - start < ENROLL_STEP_TIMEOUT_MS) {
+        xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
+        uint8_t state = finger.getImage();
+        xSemaphoreGive(fingerprintMutex);
+        fingerprintKeepAlive();
+        if (state == wanted) return true;
+        vTaskDelay(50 / portTICK_PERIOD_MS);
     }
+    return false;
+}
+
+static bool convertSample(uint8_t slot) {
+    xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
+    uint8_t rc = finger.image2Tz(slot);
+    xSemaphoreGive(fingerprintMutex);
+    return rc == FINGERPRINT_OK;
+}
+
+static bool failEnrollment(const char *message, const char *reason, String &errorOut) {
+    errorOut = reason;
+    setFingerprintLed(false);
+    showDisplayMessage(1, message, "", 3000);
+    return false;
+}
+#endif
+
+bool enrollFingerprint(String &errorOut) {
+#if AUTH_BUTTON_ONLY
+    errorOut = "NO_SENSOR";
+    return false;
+#else
+    if (!fingerprintPowerOn()) return failEnrollment("SENSOR ERROR!", "SENSOR_ERROR", errorOut);
+    setFingerprintLed(true);
+
+    uint8_t id = findFreeFingerprintSlot();
+    if (id == 0) return failEnrollment("NO FREE SLOT", "NO_FREE_SLOT", errorOut);
+
+    showDisplayMessage(1, "Place finger", "", 0);
+    if (!waitForSensorState(FINGERPRINT_OK)) return failEnrollment("TIMEOUT", "TIMEOUT", errorOut);
+    if (!convertSample(1)) return failEnrollment("BAD IMAGE", "BAD_IMAGE", errorOut);
 
     showDisplayMessage(1, "Remove finger", "", 0);
     vTaskDelay(1500 / portTICK_PERIOD_MS);
-
-    p = 0;
-    while (p != FINGERPRINT_NOFINGER) {
-        xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
-        p = finger.getImage();
-        xSemaphoreGive(fingerprintMutex);
-        fingerprintKeepAlive();
-        vTaskDelay(50 / portTICK_PERIOD_MS);
-    }
+    if (!waitForSensorState(FINGERPRINT_NOFINGER)) return failEnrollment("TIMEOUT", "TIMEOUT", errorOut);
 
     showDisplayMessage(2, "Place SAME", "finger again", 0);
-
-    p = -1;
-    while (p != FINGERPRINT_OK) {
-        xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
-        p = finger.getImage();
-        xSemaphoreGive(fingerprintMutex);
-        fingerprintKeepAlive();
-        if (p != FINGERPRINT_OK) {
-            vTaskDelay(50 / portTICK_PERIOD_MS);
-        }
-    }
+    if (!waitForSensorState(FINGERPRINT_OK)) return failEnrollment("TIMEOUT", "TIMEOUT", errorOut);
+    if (!convertSample(2)) return failEnrollment("BAD IMAGE", "BAD_IMAGE", errorOut);
 
     xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
-    p = finger.image2Tz(2);
+    uint8_t rc = finger.createModel();
     xSemaphoreGive(fingerprintMutex);
-    if (p != FINGERPRINT_OK) {
-        setFingerprintLed(false);
-        return false;
-    }
+    if (rc != FINGERPRINT_OK) return failEnrollment("MISMATCH!", "MISMATCH", errorOut);
 
     xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
-    p = finger.createModel();
-    xSemaphoreGive(fingerprintMutex);
-    if (p != FINGERPRINT_OK) {
-        setFingerprintLed(false);
-        showDisplayMessage(1, "MISMATCH!", "", 3000);
-        return false;
-    }
-
-    xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
-    p = finger.storeModel(id);
+    rc = finger.storeModel(id);
     xSemaphoreGive(fingerprintMutex);
     invalidateFingerprintCount();
+    if (rc != FINGERPRINT_OK) return failEnrollment("STORE FAILED", "STORE_FAILED", errorOut);
+
+    saveBioTemplateName(id, "Finger " + String(id));
     setFingerprintLed(false);
-    if (p == FINGERPRINT_OK) {
-        showDisplayMessage(1, "STORED OK", "", 2000);
-        return true;
-    } else {
-        return false;
-    }
+    showDisplayMessage(1, "STORED OK", "", 2000);
+    return true;
 #endif
 }
 
@@ -298,10 +306,6 @@ void updateFingerprintAsync() {
             showDisplayMessage(1, "DISPLAYED!", "", 2000);
             return;
         }
-        String challengeNonce = generateRandomPassword(16);
-        String securePayload = challengeNonce + "1";
-        String computedResponse = hashSHA256(securePayload);
-
         JsonDocument data;
         data["password"] = pendingPasswordToTransmit;
         CommsManager::sendEvent("PASS", "TRANSMITTED", &data);
@@ -330,11 +334,8 @@ void updateFingerprintAsync() {
         xSemaphoreGive(fingerprintMutex);
 
         if (tzResult == FINGERPRINT_OK) {
-            String challengeNonce = generateRandomPassword(16);
-
             xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
             uint8_t searchResult = finger.fingerSearch();
-            uint8_t matchedID = finger.fingerID;
             uint16_t matchConfidence = finger.confidence;
             xSemaphoreGive(fingerprintMutex);
 
@@ -386,9 +387,6 @@ void updateFingerprintAsync() {
                         return;
                     }
                     
-                    String securePayload = challengeNonce + String(matchedID);
-                    String computedResponse = hashSHA256(securePayload); 
-
                     JsonDocument data;
                     data["password"] = pendingPasswordToTransmit;
                     CommsManager::sendEvent("PASS", "TRANSMITTED", &data);

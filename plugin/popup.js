@@ -37,7 +37,7 @@ document.querySelectorAll('.tab-btn').forEach(button => {
 
 document.getElementById('btnRegFinger').onclick = () => {
     showMsg("Place finger on sensor...", "orange");
-    chrome.runtime.sendMessage({ target: "dashboard", type: "SEND", payload: { cmd: "ENROLL_FINGER", id: 1 } });
+    chrome.runtime.sendMessage({ target: "dashboard", type: "SEND", payload: { cmd: "ENROLL_FINGER" } });
 };
 
 document.getElementById('btnFactoryReset').onclick = () => {
@@ -620,6 +620,8 @@ chrome.runtime.onMessage.addListener((message) => {
                     pinErr.innerText = "Wrong PIN - " + json.message;
                     setTimeout(() => { if (pinErr) pinErr.innerText = ""; }, 3500);
                 }
+            } else if (json.error_code === "PIN_CHANGE_REQ") {
+                showMsg("PIN change required. Change your PIN first.", "orange");
             } else {
                 showMsg("Error: " + json.error_code, "orange");
             }

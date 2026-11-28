@@ -12,3 +12,13 @@ attestation_test/
 provisioning*.bin
 provisioning*.csv
 tests/conformance/
+
+docs/
+
+tests/host/fuzz_cbor
+tests/host/fuzz_cbor_lf
+tests/host/test_cbor_strict
+tests/host/test_ctap_validate
+tests/host/test_storage
+tests/host/test_storage_legacy
+tests/host/legacy/

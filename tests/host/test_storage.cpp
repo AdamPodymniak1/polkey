@@ -54,14 +54,16 @@ static Pk getPk(const char *cid) {
     r.ok = getPasskeyRecord(cid, r.rp, r.uid, r.name, r.priv, r.alg, r.cp, r.lbk, r.blob);
     return r;
 }
+static bool hasPk(const char *cid) {
+    for (auto &id : getAllStoredCredentialIds()) if (id == cid) return true;
+    return false;
+}
 static void touchAllReaders(const char *cid, const char *rp) {
     getPk(cid);
-    isPasskeyExists(cid);
     findAllCredentialsByRp(rp);
     getAllStoredCredentialIds();
     getAllStoredRpIds();
     findCredentialIdByRpAndUser(rp, "");
-    getFidoWebsiteInfo(rp);
     listFidoWebsites();
 }
 
@@ -125,8 +127,6 @@ static void test_passkey_legacy_payloads_still_readable() {
         EXPECT(r.cp == c.cp && r.lbk == c.lbk && r.blob == c.blob);
         EXPECT(r.rp == "old.example" && r.alg == -7);
         if (std::string(c.uid).size()) EXPECT(findCredentialIdByRpAndUser("old.example", c.uid) == cid.c_str());
-        String info = getFidoWebsiteInfo("old.example");
-        EXPECT(info == (String(c.name) + " | CRED_ID:" + cid.c_str() + "\n"));
     }
     host_fs().clear();
     fsFile("/passkeys.bin") = frame(1, -7, "nonl", "old.example", encPayload("justonefield"));
@@ -170,7 +170,7 @@ static void test_passkey_multi_record_operations() {
     EXPECT(savePk("c1", "a.com", "u1", "one", p.c_str()));
     EXPECT(savePk("c2", "a.com", "u2", "two", p.c_str()));
     EXPECT(savePk("c3", "b.com", "u3", "three", p.c_str()));
-    EXPECT(isPasskeyExists("c1") && isPasskeyExists("c2") && isPasskeyExists("c3") && !isPasskeyExists("c4"));
+    EXPECT(hasPk("c1") && hasPk("c2") && hasPk("c3") && !hasPk("c4"));
     auto a = findAllCredentialsByRp("a.com");
     EXPECT(a.size() == 2 && a[0] == "c1" && a[1] == "c2");
     EXPECT(findAllCredentialsByRp("b.com").size() == 1);
@@ -183,11 +183,8 @@ static void test_passkey_multi_record_operations() {
     EXPECT(findCredentialIdByRpAndUser("a.com", "u2") == "c2");
     EXPECT(findCredentialIdByRpAndUser("a.com", "") == "c1");
     EXPECT(findCredentialIdByRpAndUser("a.com", "u9") == "");
-    uint8_t bin[8] = {0};
     host_fs().clear();
     EXPECT(savePk("0a0b0c0d", "a.com", "u1", "one", p.c_str()));
-    EXPECT(getBinaryCredentialId("a.com", "u1", bin, sizeof bin) == 4 && bin[0] == 0x0a && bin[3] == 0x0d);
-    EXPECT(getBinaryCredentialId("a.com", "u1", bin, 2) == 0);
     host_fs().clear();
     savePk("c1", "a.com", "u1", "one", p.c_str());
     savePk("c2", "a.com", "u2", "two", p.c_str());
@@ -195,12 +192,12 @@ static void test_passkey_multi_record_operations() {
     size_t before = fsFile("/passkeys.bin").size();
     EXPECT(deletePasskeyRecord("c2"));
     EXPECT(fsFile("/passkeys.bin").size() < before);
-    EXPECT(!isPasskeyExists("c2") && getPk("c1").ok && getPk("c3").ok);
+    EXPECT(!hasPk("c2") && getPk("c1").ok && getPk("c3").ok);
     EXPECT(getPk("c1").name == "one" && getPk("c3").name == "three");
     EXPECT(!deletePasskeyRecord("c2"));
     EXPECT(!fsHas("/passkeys.tmp"));
     EXPECT(deleteFidoWebsite("a.com"));
-    EXPECT(!isPasskeyExists("c1") && getPk("c3").ok);
+    EXPECT(!hasPk("c1") && getPk("c3").ok);
     EXPECT(!deleteFidoWebsite("a.com"));
     EXPECT(!fsHas("/passkeys.tmp"));
     host_events().clear();
@@ -208,18 +205,6 @@ static void test_passkey_multi_record_operations() {
     bool listed = false;
     for (auto &e : host_events()) if (e.find("event:FIDO2:LIST") == 0 && e.find("b.com") != std::string::npos && e.find("\"discoverable_credentials_used\":1") != std::string::npos) listed = true;
     EXPECT(listed);
-}
-
-static void test_passkey_website_info_listing() {
-    std::string p = hexRepeat("55", 32);
-    savePk("cc01", "info.example", "u1", "Alice A", p.c_str());
-    savePk("cc02", "info.example", "u2", "Bob\nB", p.c_str());
-    savePk("cc03", "other.example", "u3", "Eve", p.c_str());
-    clearStorageKey();
-    String info = getFidoWebsiteInfo("info.example");
-    EXPECT(info.indexOf("Alice A | CRED_ID:cc01") >= 0);
-    EXPECT(info.indexOf("Bob\nB | CRED_ID:cc02") >= 0);
-    EXPECT(info.indexOf("Eve") < 0);
 }
 
 static void test_passkey_truncation_sweep() {
@@ -239,12 +224,11 @@ static void test_passkey_truncation_sweep() {
         EXPECT(r2.ok == (L == total));
         if (r1.ok) EXPECT(r1.name == "first" && r1.priv == p.c_str() && r1.cp == 2 && r1.lbk == "aa" && r1.blob == "bb");
         if (r2.ok) EXPECT(r2.name == "second\nuser" && r2.priv == p.c_str() && r2.cp == 3 && r2.alg == -8);
-        EXPECT(isPasskeyExists("cid-two") == (L == total));
+        EXPECT(hasPk("cid-two") == (L == total));
         for (auto &id : getAllStoredCredentialIds()) EXPECT(valid.count(id.s) == 1);
         for (auto &rp : getAllStoredRpIds()) EXPECT(validRp.count(rp.s) == 1);
         for (auto &id : findAllCredentialsByRp("two.example")) EXPECT(valid.count(id.s) == 1);
         listFidoWebsites();
-        getFidoWebsiteInfo("one.example");
         findCredentialIdByRpAndUser("two.example", "02");
         deletePasskeyRecord("cid-one");
         for (auto &id : getAllStoredCredentialIds()) EXPECT(valid.count(id.s) == 1);
@@ -284,7 +268,7 @@ static void test_passkey_corrupt_length_fields() {
         fsFile("/passkeys.bin") = f;
         Pk r = getPk("cid-a");
         EXPECT(r.ok == (status == 1));
-        EXPECT(isPasskeyExists("cid-a") == (status == 1));
+        EXPECT(hasPk("cid-a") == (status == 1));
     }
 }
 
@@ -724,8 +708,6 @@ static void test_pin_record_is_salted_kdf() {
     EXPECT(verifyFidoPinHashInternal(pre));
     pinPre("4321", pre);
     EXPECT(!verifyFidoPinHashInternal(pre));
-    EXPECT(verifyFidoPinInternal("1234"));
-    EXPECT(!verifyFidoPinInternal("12345"));
     std::string rec = pinFileText();
     for (size_t i = 3; i < rec.size(); i++) {
         if (i == 35) continue;
@@ -764,10 +746,6 @@ static void test_pin_legacy_hash_upgrades() {
     EXPECT(pinFileText().compare(0, 3, "P2$") == 0);
     EXPECT(verifyFidoPinHashInternal(pre));
     EXPECT(verifyPin("1234"));
-
-    fsFile("/pin.txt").assign(legacy.begin(), legacy.end());
-    EXPECT(verifyFidoPinInternal("1234"));
-    EXPECT(pinFileText().compare(0, 3, "P2$") == 0);
 }
 
 static void fillVault() {
@@ -789,24 +767,24 @@ static bool vaultReadable() {
 
 static void test_vault_salt_upgrade_rekeys_legacy_vault() {
     fillVault();
-    EXPECT(!nvsHas("vault_salt"));
+    EXPECT(!nvsHas("vault_v2"));
     std::string before = fileText("/passwords.json");
     EXPECT(upgradeVaultKdf("1234"));
-    EXPECT(nvsHas("vault_salt") && host_nvs()["vault_salt"].size() == 16);
+    EXPECT(nvsHas("vault_v2") && host_nvs()["vault_v2"].size() == 17);
     EXPECT(fileText("/passwords.json") != before);
     EXPECT(vaultReadable());
     EXPECT(!fsHas("/passwords.tmp") && !fsHas("/totp.tmp"));
-    EXPECT(host_nvs()["vault_mig"][0] == 0);
+    EXPECT(host_nvs()["vault_v2"][16] == 0);
     clearStorageKey();
     deriveStorageKey("1234");
     EXPECT(vaultReadable());
     deriveStorageKey("9999");
     EXPECT(getPasswordFromStorage("a.com", "bob") == "");
     deriveStorageKey("1234");
-    auto salt = host_nvs()["vault_salt"];
+    auto salt = host_nvs()["vault_v2"];
     std::string afterFirst = fileText("/passwords.json");
     EXPECT(upgradeVaultKdf("1234"));
-    EXPECT(host_nvs()["vault_salt"] == salt);
+    EXPECT(host_nvs()["vault_v2"] == salt);
     EXPECT(fileText("/passwords.json") == afterFirst);
     EXPECT(vaultReadable());
 }
@@ -814,7 +792,7 @@ static void test_vault_salt_upgrade_rekeys_legacy_vault() {
 static void test_vault_salt_set_on_empty_vault() {
     deriveStorageKey("1234");
     EXPECT(upgradeVaultKdf("1234"));
-    EXPECT(nvsHas("vault_salt"));
+    EXPECT(nvsHas("vault_v2"));
     EXPECT(savePassword("a.com", "bob", "pw-one"));
     clearStorageKey();
     deriveStorageKey("1234");
@@ -824,19 +802,19 @@ static void test_vault_salt_set_on_empty_vault() {
 static void test_vault_salt_differs_per_device() {
     deriveStorageKey("1234");
     EXPECT(upgradeVaultKdf("1234"));
-    auto s1 = host_nvs()["vault_salt"];
+    auto s1 = host_nvs()["vault_v2"];
     host_reset_environment();
     deriveStorageKey("1234");
     EXPECT(upgradeVaultKdf("1234"));
-    EXPECT(host_nvs()["vault_salt"] != s1);
+    EXPECT(host_nvs()["vault_v2"] != s1);
 }
 
 static void test_update_pin_rekeys_vault() {
     fillVault();
     EXPECT(upgradeVaultKdf("1234"));
-    auto salt = host_nvs()["vault_salt"];
+    auto salt = host_nvs()["vault_v2"];
     EXPECT(rekeyVaultForNewPin("5678"));
-    EXPECT(host_nvs()["vault_salt"] != salt);
+    EXPECT(host_nvs()["vault_v2"] != salt);
     EXPECT(vaultReadable());
     clearStorageKey();
     deriveStorageKey("5678");
@@ -860,7 +838,7 @@ static void test_vault_rekey_failure_leaves_vault_intact() {
     fsFile("/passwords.json").assign(broken.s.begin(), broken.s.end());
     std::string totpBefore = fileText("/totp.json");
     EXPECT(!upgradeVaultKdf("1234"));
-    EXPECT(!nvsHas("vault_salt"));
+    EXPECT(!nvsHas("vault_v2"));
     EXPECT(!fsHas("/passwords.tmp") && !fsHas("/totp.tmp"));
     EXPECT(fileText("/passwords.json") == broken.s);
     EXPECT(fileText("/totp.json") == totpBefore);
@@ -868,41 +846,203 @@ static void test_vault_rekey_failure_leaves_vault_intact() {
     EXPECT(getTotpSecret("gh") == "JBSWY3DPEHPK3PXP");
 }
 
+static void putFile(const char *p, const std::string &v) { fsFile(p).assign(v.begin(), v.end()); }
+
 static void test_vault_rekey_crash_recovery() {
     fillVault();
     std::string oldPw = fileText("/passwords.json"), oldTotp = fileText("/totp.json");
     EXPECT(upgradeVaultKdf("1234"));
     std::string newPw = fileText("/passwords.json"), newTotp = fileText("/totp.json");
 
-    fsFile("/passwords.json").assign(oldPw.begin(), oldPw.end());
-    fsFile("/totp.json").assign(oldTotp.begin(), oldTotp.end());
-    fsFile("/passwords.tmp").assign(newPw.begin(), newPw.end());
-    fsFile("/totp.tmp").assign(newTotp.begin(), newTotp.end());
-    host_nvs()["vault_mig"] = std::vector<uint8_t>(1, 1);
+    putFile("/passwords.json", oldPw);
+    putFile("/totp.json", oldTotp);
+    putFile("/passwords.tmp", newPw);
+    putFile("/totp.tmp", newTotp);
+    host_nvs()["vault_v2"][16] = 1;
     EXPECT(initStorage());
     EXPECT(fileText("/passwords.json") == newPw && fileText("/totp.json") == newTotp);
     EXPECT(!fsHas("/passwords.tmp") && !fsHas("/totp.tmp"));
-    EXPECT(host_nvs()["vault_mig"][0] == 0);
+    EXPECT(host_nvs()["vault_v2"][16] == 0);
     clearStorageKey();
     deriveStorageKey("1234");
     EXPECT(vaultReadable());
 
-    fsFile("/passwords.tmp").assign(oldPw.begin(), oldPw.end());
-    fsFile("/totp.tmp").assign(oldTotp.begin(), oldTotp.end());
+    putFile("/passwords.tmp", oldPw);
+    putFile("/totp.tmp", oldTotp);
+    putFile("/pin.tmp", "stale");
     EXPECT(initStorage());
-    EXPECT(!fsHas("/passwords.tmp") && !fsHas("/totp.tmp"));
+    EXPECT(!fsHas("/passwords.tmp") && !fsHas("/totp.tmp") && !fsHas("/pin.tmp"));
     EXPECT(fileText("/passwords.json") == newPw);
     EXPECT(vaultReadable());
+}
+
+static void test_vault_legacy_pending_rekey_is_finished() {
+    host_nvs()["vault_salt"] = std::vector<uint8_t>(16, 7);
+    fillVault();
+    std::string pw = fileText("/passwords.json"), totp = fileText("/totp.json");
+    putFile("/passwords.json", "{}");
+    putFile("/totp.json", "{}");
+    putFile("/passwords.tmp", pw);
+    putFile("/totp.tmp", totp);
+    host_nvs()["vault_mig"] = std::vector<uint8_t>(1, 1);
+    EXPECT(initStorage());
+    EXPECT(fileText("/passwords.json") == pw && fileText("/totp.json") == totp);
+    EXPECT(host_nvs()["vault_mig"][0] == 0);
+    deriveStorageKey("1234");
+    EXPECT(vaultReadable());
+}
+
+static void test_pin_change_crash_keeps_pin_and_vault_together() {
+    EXPECT(createPin("1234"));
+    fillVault();
+    EXPECT(upgradeVaultKdf("1234"));
+    std::string oldPin = pinFileText(), oldPw = fileText("/passwords.json"), oldTotp = fileText("/totp.json");
+    EXPECT(rekeyVaultForNewPin("5678"));
+    std::string newPin = pinFileText(), newPw = fileText("/passwords.json"), newTotp = fileText("/totp.json");
+    EXPECT(newPin != oldPin);
+
+    putFile("/pin.txt", oldPin);
+    putFile("/passwords.json", oldPw);
+    putFile("/totp.json", oldTotp);
+    putFile("/pin.tmp", newPin);
+    putFile("/passwords.tmp", newPw);
+    putFile("/totp.tmp", newTotp);
+    host_nvs()["vault_v2"][16] = 1;
+    EXPECT(initStorage());
+    EXPECT(pinFileText() == newPin);
+    EXPECT(verifyPin("5678"));
+    clearStorageKey();
+    deriveStorageKey("5678");
+    EXPECT(vaultReadable());
+
+    host_fs().erase("/pin.txt");
+    putFile("/pin.tmp", newPin);
+    host_nvs()["vault_v2"][16] = 1;
+    EXPECT(initStorage());
+    EXPECT(isPinSet() && verifyPin("5678"));
+}
+
+static void test_ctap_pin_change_keeps_vault_readable() {
+    EXPECT(createPin("1234"));
+    fillVault();
+    EXPECT(upgradeVaultKdf("1234"));
+    uint8_t oldPre[16];
+    pinPre("1234", oldPre);
+
+    clearStorageKey();
+    EXPECT(changePinFromHash(oldPre, "5678") == PIN_CHANGE_OK);
+    EXPECT(verifyPin("5678"));
+    EXPECT(!verifyPin("1234"));
+    resetFailedPinAttempts();
+    EXPECT(getPasswordFromStorage("a.com", "bob") == "");
+    deriveStorageKey("5678");
+    EXPECT(vaultReadable());
+
+    pinPre("5678", oldPre);
+    EXPECT(changePinFromHash(oldPre, "abcdef") == PIN_CHANGE_OK);
+    EXPECT(vaultReadable());
+    clearStorageKey();
+    deriveStorageKey("abcdef");
+    EXPECT(vaultReadable());
+
+    pinPre("abcdef", oldPre);
+    std::string record = pinFileText(), pw = fileText("/passwords.json");
+    EXPECT(changePinFromHash(oldPre, "12") == PIN_CHANGE_TOO_SHORT);
+    EXPECT(pinFileText() == record && fileText("/passwords.json") == pw);
+
+    uint8_t wrong[16];
+    pinPre("0000", wrong);
+    EXPECT(changePinFromHash(wrong, "5678") == PIN_CHANGE_FAILED);
+    EXPECT(pinFileText() == record && fileText("/passwords.json") == pw);
+    EXPECT(vaultReadable());
+}
+
+static void test_ctap_pin_change_refused_for_unmigrated_vault() {
+    EXPECT(createPin("1234"));
+    fillVault();
+    std::string record = pinFileText(), pw = fileText("/passwords.json");
+    uint8_t oldPre[16];
+    pinPre("1234", oldPre);
+    EXPECT(changePinFromHash(oldPre, "5678") == PIN_CHANGE_VAULT_NOT_MIGRATED);
+    EXPECT(pinFileText() == record && fileText("/passwords.json") == pw);
+    EXPECT(vaultReadable());
+    EXPECT(upgradeVaultKdf("1234"));
+    EXPECT(changePinFromHash(oldPre, "5678") == PIN_CHANGE_OK);
+    clearStorageKey();
+    deriveStorageKey("5678");
+    EXPECT(vaultReadable());
+}
+
+static void test_ctap_pin_change_on_empty_vault() {
+    EXPECT(createPin("1234"));
+    uint8_t oldPre[16];
+    pinPre("1234", oldPre);
+    EXPECT(changePinFromHash(oldPre, "5678") == PIN_CHANGE_OK);
+    deriveStorageKey("5678");
+    EXPECT(upgradeVaultKdf("5678"));
+    EXPECT(savePassword("a.com", "bob", "pw-one"));
+    clearStorageKey();
+    deriveStorageKey("5678");
+    EXPECT(getPasswordFromStorage("a.com", "bob") == "pw-one");
+}
+
+static void test_v1_salted_vault_migrates() {
+    host_nvs()["vault_salt"] = std::vector<uint8_t>(16, 9);
+    fillVault();
+    EXPECT(upgradeVaultKdf("1234"));
+    EXPECT(nvsHas("vault_v2") && !nvsHas("vault_salt") && !nvsHas("vault_mig"));
+    clearStorageKey();
+    deriveStorageKey("1234");
+    EXPECT(vaultReadable());
+}
+
+static void test_pin_success_unblocks_biometrics() {
+    EXPECT(createPin("1234"));
+    for (int i = 0; i < 8; i++) incrementFailedUvAttempts();
+    EXPECT(!verifyPin("0000"));
+    EXPECT(getFailedUvAttempts() == 8);
+    EXPECT(verifyPin("1234"));
+    EXPECT(getFailedUvAttempts() == 0);
+    for (int i = 0; i < 8; i++) incrementFailedUvAttempts();
+    uint8_t pre[16];
+    pinPre("0000", pre);
+    EXPECT(!verifyFidoPinHashInternal(pre));
+    EXPECT(getFailedUvAttempts() == 8);
+    pinPre("1234", pre);
+    EXPECT(verifyFidoPinHashInternal(pre));
+    EXPECT(getFailedUvAttempts() == 0);
+}
+
+static void test_forced_pin_change_flag() {
+    EXPECT(createPin("1234"));
+    uint8_t pre[16];
+    pinPre("1234", pre);
+    EXPECT(!pinMatchesForcedChange(pre, "1234"));
+    setForcePinChange(true);
+    EXPECT(pinMatchesForcedChange(pre, "1234"));
+    EXPECT(!pinMatchesForcedChange(pre, "5678"));
+    EXPECT(changePinFromHash(pre, "5678") == PIN_CHANGE_OK);
+    EXPECT(!getForcePinChange());
+    setForcePinChange(true);
+    deriveStorageKey("5678");
+    EXPECT(rekeyVaultForNewPin("9999"));
+    EXPECT(!getForcePinChange());
+    setForcePinChange(true);
+    EXPECT(createPin("4321"));
+    EXPECT(!getForcePinChange());
 }
 
 static void test_factory_reset_clears_vault_salt() {
     deriveStorageKey("1234");
     EXPECT(upgradeVaultKdf("1234"));
-    EXPECT(nvsHas("vault_salt"));
+    EXPECT(nvsHas("vault_v2"));
+    putFile("/pin.tmp", "x");
     factoryResetSystem();
-    EXPECT(!nvsHas("vault_salt") && !nvsHas("vault_mig"));
+    EXPECT(!nvsHas("vault_v2") && !nvsHas("vault_salt") && !nvsHas("vault_mig") && !fsHas("/pin.tmp"));
+    deriveStorageKey("1234");
+    EXPECT(upgradeVaultKdf("1234"));
     resetFido2System();
-    EXPECT(!nvsHas("vault_salt"));
+    EXPECT(!nvsHas("vault_v2"));
 }
 
 static void test_passkey_key_source_migration() {
@@ -1043,7 +1183,6 @@ int main() {
     RUN(test_passkey_legacy_payloads_still_readable);
     RUN(test_passkey_record_layout);
     RUN(test_passkey_multi_record_operations);
-    RUN(test_passkey_website_info_listing);
     RUN(test_passkey_truncation_sweep);
     RUN(test_passkey_corrupt_length_fields);
     RUN(test_passkey_random_corruption_is_safe);
@@ -1067,6 +1206,14 @@ int main() {
     RUN(test_update_pin_rekeys_vault);
     RUN(test_vault_rekey_failure_leaves_vault_intact);
     RUN(test_vault_rekey_crash_recovery);
+    RUN(test_vault_legacy_pending_rekey_is_finished);
+    RUN(test_pin_change_crash_keeps_pin_and_vault_together);
+    RUN(test_ctap_pin_change_keeps_vault_readable);
+    RUN(test_ctap_pin_change_refused_for_unmigrated_vault);
+    RUN(test_ctap_pin_change_on_empty_vault);
+    RUN(test_v1_salted_vault_migrates);
+    RUN(test_pin_success_unblocks_biometrics);
+    RUN(test_forced_pin_change_flag);
     RUN(test_factory_reset_clears_vault_salt);
     RUN(test_passkey_key_source_migration);
     RUN(test_passkey_migration_edge_cases);

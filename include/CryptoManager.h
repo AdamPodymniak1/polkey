@@ -4,7 +4,6 @@
 #include <Arduino.h>
 #include "mbedtls/gcm.h"
 #include "mbedtls/md.h"
-#include <sodium.h>
 
 extern bool encryptionActive;
 extern byte aesKey[32];
