@@ -911,6 +911,28 @@ static void writeCosePublicKey(CborEncoder &enc, int algId, const uint8_t *pk, s
     }
 }
 
+static uint8_t waitForUserTouch(FIDO2HIDDevice &device, uint32_t channel) {
+    showDisplayMessage(1, UI_PROMPT_TOUCH, "", 0);
+    unsigned long start = millis();
+    unsigned long lastKeepAlive = 0;
+    while (millis() - start < 15000) {
+        if (device.hasPendingCommand && device.pendingCmd == CTAPHID_CANCEL && device.pendingChannel == channel) {
+            device.hasPendingCommand = false;
+            showDisplayMessage(1, "CANCELLED", "", 0);
+            return 0x2D;
+        }
+        if (lastKeepAlive == 0 || millis() - lastKeepAlive > 500) {
+            uint8_t status = 0x02;
+            device.sendCtapResponse(channel, CTAPHID_KEEPALIVE, &status, 1);
+            lastKeepAlive = millis();
+        }
+        if (fidoVerifyFingerprint(true)) return 0x00;
+        delay(50);
+    }
+    showDisplayMessage(1, "TIMEOUT", "", 0);
+    return 0x2F;
+}
+
 void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_t len) {
     if (len == 0) return;
     uint8_t ctap2Cmd = data[0];
@@ -1056,7 +1078,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         return;
     }
     else if (ctap2Cmd == 0x0B) {
-        responseBuffer[0] = 0x00;
+        responseBuffer[0] = waitForUserTouch(*this, channel);
         sendCtapResponse(channel, CTAPHID_CBOR, responseBuffer, 1);
         free(responseBuffer);
         return;
@@ -1306,7 +1328,10 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         bool pinVerified = false;
         if (mcPinParamPresent) {
             uint8_t err = 0;
-            if (mcPinUvAuthParamLen == 0) err = isFidoPinSet() ? 0x33 : 0x35;
+            if (mcPinUvAuthParamLen == 0) {
+                err = waitForUserTouch(*this, channel);
+                if (err == 0) err = isFidoPinSet() ? 0x33 : 0x35;
+            }
             else if (!isFidoPinSet() && !activeAuthTokenValid) err = 0x35;
             else if (mcPinProtocol != 1) err = 0x33;
             else if (!verifyPinUvAuthParam(clientDataHash, mcPinUvAuthParam, mcPinUvAuthParamLen, 0x01)) err = 0x33;
@@ -1960,7 +1985,10 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         bool pinVerified = false;
         if (gaPinParamPresent) {
             uint8_t err = 0;
-            if (gaPinUvAuthParamLen == 0) err = isFidoPinSet() ? 0x33 : 0x35;
+            if (gaPinUvAuthParamLen == 0) {
+                err = waitForUserTouch(*this, channel);
+                if (err == 0) err = isFidoPinSet() ? 0x33 : 0x35;
+            }
             else if (!isFidoPinSet() && !activeAuthTokenValid) err = 0x35;
             else if (gaPinProtocol != 1) err = 0x33;
             else if (!verifyPinUvAuthParam(clientDataHash, gaPinUvAuthParam, gaPinUvAuthParamLen, 0x02)) err = 0x33;
