@@ -5,6 +5,9 @@
 #include "StorageManager.h"
 #include "CryptoManager.h"
 #include "CommsManager.h"
+#ifndef LEGACY_STORAGE
+#include "Base32.h"
+#endif
 #include "host_hooks.h"
 #include "mbedtls/md.h"
 #include "mbedtls/aes.h"
@@ -1177,6 +1180,69 @@ static void test_largeblob_and_resets() {
     EXPECT(host_nvs()["sl_secret"] != oldSecret);
 }
 
+static void test_factory_reset_invalidates_credentials() {
+    uint8_t uid[4] = {1, 2, 3, 4}, out[256];
+    size_t len = 0;
+    String u, n, p;
+    int a;
+    std::string priv = hexRepeat("33", 32);
+    for (int path = 0; path < 3; path++) {
+        host_reset_environment();
+        EXPECT(wrapCred("keep.example", uid, 4, "alice", priv.c_str(), -7, out, sizeof out, len));
+        EXPECT(unwrapStatelessCredential(out, len, "keep.example", u, n, p, a));
+        host_nvs()["fido_dk"] = Bytes(32, 0x5A);
+        host_nvs()["fido_ks"] = Bytes(1, 1);
+        if (path == 0) {
+            factoryResetSystem();
+        } else if (path == 1) {
+            resetFido2System();
+        } else {
+            EXPECT(createPin("1234"));
+            for (int i = 0; i < 10; i++) verifyPin("bad");
+            EXPECT(host_restarted());
+        }
+        EXPECT(!unwrapStatelessCredential(out, len, "keep.example", u, n, p, a));
+        EXPECT(!nvsHas("fido_dk") && !nvsHas("fido_ks"));
+    }
+}
+
+static std::string base32Of(size_t chars) { return std::string(chars, 'A'); }
+
+static void test_base32_never_writes_past_capacity() {
+    uint8_t out[TOTP_KEY_MAX_BYTES];
+    EXPECT(decodeBase32("", out, sizeof out) == 0);
+    EXPECT(decodeBase32("MZXW6YTBOI", out, sizeof out) == 6 && memcmp(out, "foobar", 6) == 0);
+    EXPECT(decodeBase32("mzxw 6ytb-oi======", out, sizeof out) == 6 && memcmp(out, "foobar", 6) == 0);
+    EXPECT(decodeBase32(base32Of(103).c_str(), out, sizeof out) == 64);
+    for (size_t chars = 104; chars < 400; chars++) EXPECT(decodeBase32(base32Of(chars).c_str(), out, sizeof out) == -1);
+    for (size_t cap = 0; cap < 8; cap++) {
+        std::vector<uint8_t> small(cap ? cap : 1);
+        int r = decodeBase32("MZXW6YTBOI", small.data(), cap);
+        EXPECT(cap >= 6 ? r == 6 : r == -1);
+    }
+    EXPECT(decodeBase32(nullptr, out, sizeof out) == -1);
+}
+
+bool importVaultPlaintext(JsonDocument &in, bool overwrite, uint32_t &importedCount, uint32_t &skippedCount);
+
+static void test_totp_secret_length_is_limited() {
+    deriveStorageKey("1234");
+    EXPECT(saveTotpSecret("ok", "JBSWY3DPEHPK3PXP"));
+    EXPECT(saveTotpSecret("longest", String(base32Of(103).c_str())));
+    std::string stored = fileText("/totp.json");
+    EXPECT(!saveTotpSecret("toolong", String(base32Of(104).c_str())));
+    EXPECT(!saveTotpSecret("huge", String(base32Of(2000).c_str())));
+    EXPECT(!saveTotpSecret("empty", ""));
+    EXPECT(!saveTotpSecret("notbase32", "!!!!"));
+    EXPECT(fileText("/totp.json") == stored);
+    JsonDocument in;
+    deserializeJson(in, String(("{\"totp\":[{\"name\":\"a\",\"secret\":\"" + base32Of(300) + "\"},{\"name\":\"b\",\"secret\":\"JBSWY3DPEHPK3PXP\"}]}").c_str()));
+    uint32_t imported = 0, skipped = 0;
+    EXPECT(importVaultPlaintext(in, false, imported, skipped));
+    EXPECT(imported == 1 && skipped == 1);
+    EXPECT(getTotpSecret("a") == "" && getTotpSecret("b") == "JBSWY3DPEHPK3PXP");
+}
+
 int main() {
     RUN(test_passkey_roundtrip);
     RUN(test_passkey_username_special_chars);
@@ -1218,6 +1284,9 @@ int main() {
     RUN(test_passkey_key_source_migration);
     RUN(test_passkey_migration_edge_cases);
     RUN(test_largeblob_and_resets);
+    RUN(test_factory_reset_invalidates_credentials);
+    RUN(test_base32_never_writes_past_capacity);
+    RUN(test_totp_secret_length_is_limited);
     printf("\n%d assertions passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

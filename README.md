@@ -31,7 +31,7 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 
 ### Advanced Cryptography & FIDO2
 
-* **FIDO2 & WebAuthn:** Supports MakeCredential and GetAssertion flows, Resident Passkeys, and the CTAP2 HID protocol. Passes the open-source [`solokeys/fido2-tests`](https://github.com/solokeys/fido2-tests) compliance suite (194 passed, 8 skipped as Trezor- or NFC-only; run on 2026-11-28 with a fingerprint-variant test build that simulates user presence, using a locally adjusted copy of the suite). The suite has not been re-run against the current `setPIN`/`changePIN` replies and touch-only key selection. It is **not certified** by the FIDO Alliance and has not been run against the official FIDO Alliance Conformance Tools.
+* **FIDO2 & WebAuthn:** Supports MakeCredential and GetAssertion flows, Resident Passkeys, and the CTAP2 HID protocol. Passes the open-source [`solokeys/fido2-tests`](https://github.com/solokeys/fido2-tests) compliance suite (194 passed, 8 skipped as Trezor- or NFC-only; run on 2026-11-29 with a fingerprint-variant test build that simulates user presence, using a locally adjusted copy of the suite). It is **not certified** by the FIDO Alliance and has not been run against the official FIDO Alliance Conformance Tools.
 
 
 * **Post-Quantum Ready:** Implements ML-DSA (44, 65, 87), using the C implementation from the [PQClean](https://github.com/PQClean/PQClean) project (archived upstream, kept deliberately), alongside standard algorithms (ES256, Ed25519, RS256).
@@ -52,7 +52,7 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 * **Hardware Password Manager:** Store credentials encrypted with AES-GCM.
 
 
-* **TOTP Authenticator:** Generate time-based 6-digit codes via a standard HMAC-SHA1 moving counter.
+* **TOTP Authenticator:** Generate time-based 6-digit codes via a standard HMAC-SHA1 moving counter (secrets of up to 64 bytes).
 
 
 * **Protected Storage:** Pure binary and JSON-based EEPROM/SPIFFS storage for FIDO2 keys and passwords.
@@ -67,7 +67,7 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 * **Biometric User Verification (UV):** Fingerprint enrollment and verification tied directly to credential access and FIDO2 assertions. Enrolling stores the finger in a free slot and keeps the existing ones. After 8 failed attempts fingerprint verification is blocked until the correct PIN is entered; a touch is still accepted to select the key, so that the PIN prompt can be reached.
 
 
-* **Brute-Force Protection:** Secure wipe triggered automatically after 10 invalid PIN attempts.
+* **Brute-Force Protection:** Secure wipe triggered automatically after 10 invalid PIN attempts. Every reset, including this wipe, invalidates all previously registered FIDO credentials.
 
 
 * **Hardware TRNG:** Keys, salts, nonces and secrets come from the ESP32-S3 hardware random number generator (`esp_random` / `esp_fill_random`). The firmware does not use Wi-Fi or Bluetooth, so radio noise is **not** an entropy source here. Instead, `setup()` calls `bootloader_random_enable()` before any key material is generated, which feeds the generator with internal noise sampled by the SAR ADC and stays enabled while the firmware runs. The chip also mixes in its always-on 8 MHz internal oscillator as a secondary source. The SAR ADC is therefore reserved: call `bootloader_random_disable()` before adding any code that uses the ADC, Wi-Fi or Bluetooth (see the [ESP-IDF RNG documentation](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/system/random.html)). Output quality has not been independently measured on this hardware.
@@ -84,7 +84,7 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 2. **Authentication:** The user unlocks the vault by submitting the master PIN in the popup; a fingerprint cannot unlock it. Fingerprint (or button) approval on the device is requested separately for operations such as releasing a password.
 
 
-3. **Password Autofill:** When visiting a website, right-clicking on an input field allows you to select **Autofill Saved Password** or **Generate ESP32 Password & Save**. The extension requests the credential from the ESP32-S3 over the secure tunnel and automatically fills in the password input on the active page.
+3. **Password Autofill:** When visiting a website, right-clicking on an input field allows you to select **Autofill Saved Password** or **Generate ESP32 Password & Save**. The extension requests the credential from the ESP32-S3 over the secure tunnel and automatically fills in the password input on the active page. Autofill works only on HTTPS pages, `localhost` and local files, fills the form that was right-clicked, and is abandoned if the tab has moved to another page before the password arrives.
 
 
 4. **TOTP Generation:** Opening the TOTP tab retrieves current epoch-synchronized 6-digit codes from the hardware, automatically updating the countdown timer every second.
@@ -188,9 +188,10 @@ What the firmware does by itself:
 - **Passkey key:** passkeys are AES-GCM encrypted with a key that is no longer derived from the MAC address. A random per-device secret stored in NVS is used (an HMAC key already present in eFuse would be used instead, the firmware never writes eFuses). Existing devices are migrated automatically at boot (`fido_ks` in NVS records the active key source, migration is idempotent and restart-safe).
 - **PIN:** stored as `P2$<salt>$PBKDF2-HMAC-SHA256(SHA256(pin)[:16], salt)` with a random per-device salt. The 16-byte prehash is what CTAP `clientPin` sends, so FIDO and serial PIN checks share one record. Old unsalted hashes are upgraded on the next successful PIN check.
 - **Vault key:** `PBKDF2-HMAC-SHA256(SHA256(pin)[:16], vault salt)` with a random per-device salt stored in NVS. Changing the PIN, through `UPDATE_PIN` or CTAP `changePIN`, re-encrypts the vault under a fresh salt. The new vault files and PIN record are committed together through temp files and a single NVS write, and the change is finished or discarded at boot after a power loss. A vault stored in an older format is converted at the first unlock over serial; until then CTAP `changePIN` is refused so that no data is lost. Older firmware cannot read a converted vault.
+- Release builds print no FIDO debug logs and have no core dump partition (`partitions_polkey.csv`), so a crash does not leave secrets in flash. Build with `-D FIDO_DEBUG_CDC` to get logs on the USB serial port.
 - `SECURITY_STATUS` reports `flash_encryption`, `secure_boot`, `efuse_hmac_key` and the active passkey key source.
 
-Flash encryption and Secure Boot are not enabled. Both work by programming eFuses, which this project does not do, and the Arduino core bootloader is built without them. Until they are enabled, anyone with a flash dump can read the NVS secret that protects the passkey key, so the at-rest protection is weaker than with hardware-backed keys.
+Flash encryption and Secure Boot are not enabled. Both work by programming eFuses, which this project does not do, and the Arduino core bootloader is built without them. Until they are enabled, anyone with a flash dump can read the NVS secret that protects the passkey key, so the at-rest protection is weaker than with hardware-backed keys. Enabling them is planned as the very last step, once no further functionality is going to be added, to keep the firmware easy to test until then.
 
 ## FIDO2 Attestation Certificate Provisioning
 

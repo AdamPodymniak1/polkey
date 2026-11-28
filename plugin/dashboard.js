@@ -155,6 +155,7 @@ function processIncomingLine(text) {
                 }
             }
         } else if (jsonMsg.type === "error") {
+            if (jsonMsg.module === "PASS") pendingAutoGenerate = null;
             if (jsonMsg.error_code === "PIN_REQ") setAuthState("PIN_REQ");
             else if (jsonMsg.error_code === "NEW_PIN_REQ") setAuthState("NEW_PIN_REQ");
             else if (jsonMsg.error_code === "BAD_PIN_ATTEMPT") terminal.innerText += "Wrong PIN\n";
@@ -162,6 +163,7 @@ function processIncomingLine(text) {
                 dispatchBackupEvent(jsonMsg);
             }
             else if (jsonMsg.error_code === "NOT_FOUND") {
+                pendingAutoGenerate = null;
                 if (pendingGetPassword) {
                     terminal.innerText += `[System] Password not found.\n`;
                     pendingGetPassword = null;
@@ -311,17 +313,22 @@ async function runBackupImport(hexBlob, sha256, passphrase, overwrite) {
     }
 }
 
-function fillCredentialsInTab(targetObj, passwordValue) {
-    const targetTabId = targetObj ? targetObj.tabId : null;
-    const targetLogin = targetObj ? targetObj.login : null;
-
-    if (targetTabId) {
-        chrome.tabs.sendMessage(targetTabId, { type: "FILL_CREDENTIALS", password: passwordValue, login: targetLogin }).catch(() => {});
-    } else {
-        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-            if (tabs.length > 0) chrome.tabs.sendMessage(tabs[0].id, { type: "FILL_CREDENTIALS", password: passwordValue, login: targetLogin }).catch(() => {});
+async function fillCredentialsInTab(target, passwordValue) {
+    if (!target || !target.tabId) return;
+    try {
+        const tab = await chrome.tabs.get(target.tabId);
+        const page = tab ? VaultSecurity.describePage(tab.url) : null;
+        if (!page || page.key !== target.pageKey) {
+            terminal.innerText += "[System] Page changed, password was not filled.\n";
+            return;
+        }
+        await chrome.tabs.sendMessage(target.tabId, {
+            type: "FILL_CREDENTIALS",
+            password: passwordValue,
+            login: target.login,
+            pageKey: target.pageKey
         });
-    }
+    } catch (e) {}
 }
 
 async function readLoop() {
@@ -428,32 +435,42 @@ const handleSendAction = async () => {
 document.getElementById('sendBtn').onclick = handleSendAction;
 inputField.addEventListener("keyup", async (event) => { if (event.key === "Enter") await handleSendAction(); });
 
+const CONTENT_SCRIPT_ACTIONS = new Set(["GET_PASSWORD", "AUTO_GENERATE"]);
+
+function describeRequester(sender) {
+    if (!sender || sender.id !== chrome.runtime.id || !sender.tab || sender.frameId !== 0) return null;
+    const page = VaultSecurity.describePage(sender.url);
+    return page ? { site: page.site, pageKey: page.key, tabId: sender.tab.id } : null;
+}
+
+function handleContentRequest(message, sender) {
+    const requester = describeRequester(sender);
+    const login = typeof message.login === "string" ? message.login.trim() : "";
+    if (!requester || !login || !isConnected || authState !== "READY") return "ignored";
+
+    if (message.type === "GET_PASSWORD") {
+        if (pendingGetPassword) return "busy";
+        pendingGetPassword = { ...requester, login };
+        sendSecure({ cmd: "GET_PASS", site: requester.site, login });
+    } else {
+        if (pendingAutoGenerate) return "busy";
+        pendingAutoGenerate = { ...requester, login };
+        sendSecure({ cmd: "SAVE_PASS", site: requester.site, login, autogen: true });
+    }
+    return "ok";
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!VaultSecurity.isExtensionPage(sender)) {
+        if (message.target === "dashboard" && CONTENT_SCRIPT_ACTIONS.has(message.type)) {
+            sendResponse({ status: handleContentRequest(message, sender) });
+        }
+        return;
+    }
+
     if (message.type === "PING") {
         sendResponse({ connected: isConnected, authState: authState });
     } else if (message.type === "ACTIVE_SITE") {
-        sendResponse({ status: "ok" });
-    } else if (message.type === "AUTO_GENERATE") {
-        if (isConnected && authState === "READY") {
-            if (pendingAutoGenerate) return sendResponse({ status: "busy" });
-            pendingAutoGenerate = { 
-                domain: message.hostname, 
-                login: message.login,
-                tabId: message.senderTabId || (sender.tab && sender.tab.id)
-            };
-            sendSecure({ cmd: "SAVE_PASS", site: message.hostname, login: message.login, autogen: true });
-        }
-        sendResponse({ status: "ok" });
-    } else if (message.type === "GET_PASSWORD") {
-        if (isConnected && authState === "READY") {
-            if (pendingGetPassword) return sendResponse({ status: "busy" });
-            pendingGetPassword = {
-                domain: message.hostname,
-                login: message.login,
-                tabId: message.senderTabId || (sender.tab && sender.tab.id)
-            };
-            sendSecure({ cmd: "GET_PASS", site: message.hostname, login: message.login });
-        }
         sendResponse({ status: "ok" });
     } else if (message.type === "CMD_LIST_PASS") {
         sendSecure({ cmd: "LIST_PASS" });

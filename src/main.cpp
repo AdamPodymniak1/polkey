@@ -13,6 +13,7 @@
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
 #include "bootloader_random.h"
+#include "esp_flash.h"
 #include "USB.h"
 #include "USBCDC.h"
 
@@ -438,10 +439,20 @@ void cliTask(void *pvParameters) {
 }
 
 #ifndef FACTORY_PROVISIONING_BUILD
+static void eraseResidualCoreDump() {
+    const uint32_t offset = 0x7F0000;
+    const uint32_t size = 0x10000;
+    uint32_t header = 0xFFFFFFFF;
+    if (esp_flash_read(NULL, &header, offset, sizeof(header)) == ESP_OK && header != 0xFFFFFFFF) {
+        esp_flash_erase_region(NULL, offset, size);
+    }
+}
+
 void setup() {
     WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
 
     bootloader_random_enable();
+    eraseResidualCoreDump();
 
     displayMutex = xSemaphoreCreateMutex();
     fingerprintMutex = xSemaphoreCreateMutex();

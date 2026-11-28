@@ -10,35 +10,21 @@
 #include <algorithm>
 #include "esp_mac.h"
 
-#define DEBUG_UART_BAUD  115200
-
-#if ARDUINO_USB_CDC_ON_BOOT
-  #define DebugLog Serial0
-#else
-  static HardwareSerial DebugLog(0);
-#endif
-static bool debugLogReady = false;
-
-static void initDebugLog() {
-    if (debugLogReady) return;
-    DebugLog.begin(DEBUG_UART_BAUD);
-    debugLogReady = true;
-    DebugLog.println("\n[DBG] FIDO2 debug UART online (Serial0 / UART0 default pins)");
-}
-
+#ifdef FIDO_DEBUG_CDC
 static void fidoLogf(const char* tag, const char* fmt, ...) {
     char msg[192];
     va_list args;
     va_start(args, fmt);
     vsnprintf(msg, sizeof(msg), fmt, args);
     va_end(args);
-#ifdef FIDO_DEBUG_CDC
     Serial.printf("[DBG][%10lu][%s] %s\n", (unsigned long)millis(), tag, msg);
-#else
-    if (!debugLogReady) initDebugLog();
-    DebugLog.printf("[%10lu][%s] %s\n", (unsigned long)millis(), tag, msg);
-#endif
 }
+#else
+static void fidoLogf(const char* tag, const char* fmt, ...) {
+    (void)tag;
+    (void)fmt;
+}
+#endif
 
 static std::vector<String> nextAssertionCreds;
 static size_t nextAssertionIdx = 0;
@@ -149,6 +135,11 @@ static bool verifyPinUvAuthParamMsg(const uint8_t *msg, size_t msgLen, const uin
     for (size_t i = 0; i < 16; i++) diff |= mac[i] ^ param[i];
     return diff == 0;
 }
+
+static const uint8_t PIN_PERM_BIO_ENROLL = 0x08;
+static const uint8_t PIN_PERM_CONFIG = 0x20;
+static const uint8_t PIN_PERM_BIO_PREVIEW = 0x80;
+static const uint64_t MAX_CONFIGURABLE_MIN_PIN_LENGTH = 16;
 
 static bool verifyPinUvAuthParam(const uint8_t *clientDataHash, const uint8_t *param, size_t paramLen, uint8_t requiredPerm) {
     return verifyPinUvAuthParamMsg(clientDataHash, 32, param, paramLen, requiredPerm);
@@ -396,7 +387,6 @@ FIDO2HIDDevice::FIDO2HIDDevice() {
 }
 
 void FIDO2HIDDevice::begin() {
-    initDebugLog();
     fidoLogf("SYS", "FIDO2HIDDevice::begin()");
     initializeDynamicAaguid();
     initFidoAttestation();
@@ -507,6 +497,12 @@ void FIDO2HIDDevice::processU2fCommand(uint32_t channel, uint8_t* data, uint16_t
     }
 
     uint16_t reqLen = (data[5] << 8) | data[6];
+    if (!u2fRequestFits(data, len)) {
+        fidoLogf("U2F", "REJECT: Lc=%u exceeds framed length %u", reqLen, len);
+        uint8_t err[] = {0x67, 0x00};
+        sendCtapResponse(channel, CTAPHID_MSG, err, 2);
+        return;
+    }
     uint8_t* payload = &data[7];
     fidoLogf("U2F", "reqLen(Lc)=%u framedLen=%u", reqLen, len);
 
@@ -631,6 +627,11 @@ void FIDO2HIDDevice::processU2fCommand(uint32_t channel, uint8_t* data, uint16_t
         }
 
         uint8_t khLen = payload[64];
+        if (!u2fKeyHandleFits(reqLen, khLen)) {
+            uint8_t err[] = {0x6A, 0x80};
+            sendCtapResponse(channel, CTAPHID_MSG, err, 2);
+            return;
+        }
         String khHex = toHex(payload + 65, khLen);
         String appIdHex = toHex(payload + 32, 32);
 
@@ -638,7 +639,7 @@ void FIDO2HIDDevice::processU2fCommand(uint32_t channel, uint8_t* data, uint16_t
         int alg;
 
         bool handleOk = false;
-        if ((size_t)reqLen >= 65 + (size_t)khLen) {
+        {
             String statelessUid, statelessName, statelessPriv;
             int statelessAlg = 0;
             if (unwrapStatelessCredentialByHash(payload + 65, khLen, payload + 32, statelessUid, statelessName, statelessPriv, statelessAlg)) {
@@ -2032,6 +2033,17 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
             pinVerified = true;
         }
 
+        if (!optionUP) {
+            if (extensionRequested) {
+                uint8_t err = CTAP2_ERR_UNSUPPORTED_OPTION;
+                sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
+                free(responseBuffer);
+                return;
+            }
+            largeBlobKeyRequested = false;
+            credBlobRequested = false;
+        }
+
         if ((optionUP || optionUV) && fingerprintRequiredButMissing()) {
             showDisplayMessage(2, "NO FINGER", "ENROLLED", 1500);
             uint8_t err = CTAP2_ERR_NOT_ALLOWED;
@@ -2696,7 +2708,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
             }
             uint8_t mockToken[32];
             memcpy(mockToken, activeAuthToken, 32);
-            activeAuthTokenPerms |= 0x07;
+            activeAuthTokenPerms |= 0x07 | PIN_PERM_BIO_PREVIEW;
             uint8_t encToken[32];
             if (!aesCbcZeroIvEncrypt(sessionSharedSecret, mockToken, 32, encToken)) {
                 activeAuthTokenValid = false;
@@ -3730,6 +3742,11 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         uint64_t newMinPinLength = 0;
         bool haveNewMinPinLength = false;
         bool forceChangePin = false;
+        size_t subParamsStart = 0;
+        size_t subParamsEnd = 0;
+        uint64_t pinUvAuthProtocol = 0;
+        uint8_t pinUvAuthParam[32] = {0};
+        size_t pinUvAuthParamLen = 0;
 
         for (uint64_t i = 0; i < rootElements; i++) {
             uint8_t keyType; uint64_t mapKey;
@@ -3737,6 +3754,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
                 if (mapKey == 0x01) {
                     uint8_t valType; parser.readTypeAndValue(valType, subCommand);
                 } else if (mapKey == 0x02) {
+                    subParamsStart = parser.getOffset();
                     uint8_t subType; uint64_t subElem;
                     if (parser.readTypeAndValue(subType, subElem) && subType == 5) {
                         for (uint64_t j = 0; j < subElem; j++) {
@@ -3752,15 +3770,46 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
                             } else { parser.skipValue(); }
                         }
                     } else { parser.skipValue(); }
+                    subParamsEnd = parser.getOffset();
+                } else if (mapKey == 0x03) {
+                    uint8_t valType; parser.readTypeAndValue(valType, pinUvAuthProtocol);
+                } else if (mapKey == 0x04) {
+                    if (!parser.readByteString(pinUvAuthParam, sizeof(pinUvAuthParam), pinUvAuthParamLen)) {
+                        parser.skipValue();
+                    }
                 } else { parser.skipValue(); }
             } else { parser.skipValue(); }
         }
 
+        bool deviceProtected = isFidoPinSet() || (!AUTH_BUTTON_ONLY && getEnrolledFingerprintCount() > 0);
         uint8_t configError = 0x00;
+        if (deviceProtected) {
+            if (pinUvAuthParamLen == 0) {
+                configError = 0x36;
+            } else if (pinUvAuthProtocol != 1) {
+                configError = pinUvAuthProtocol == 0 ? 0x14 : 0x02;
+            } else {
+                std::vector<uint8_t> authMessage(32, 0xFF);
+                authMessage.push_back(0x0D);
+                authMessage.push_back((uint8_t)subCommand);
+                if (subParamsEnd > subParamsStart) {
+                    authMessage.insert(authMessage.end(), data + 1 + subParamsStart, data + 1 + subParamsEnd);
+                }
+                if (!verifyPinUvAuthParamMsg(authMessage.data(), authMessage.size(), pinUvAuthParam, pinUvAuthParamLen, PIN_PERM_CONFIG)) {
+                    configError = 0x33;
+                }
+            }
+        }
+        if (configError != 0x00) {
+            sendCtapResponse(channel, CTAPHID_CBOR, &configError, 1);
+            free(responseBuffer);
+            return;
+        }
+
         if (subCommand == 0x03) {
             uint8_t currentMin = getMinPinLength();
             uint64_t requestedMin = haveNewMinPinLength ? newMinPinLength : currentMin;
-            if (requestedMin < currentMin || requestedMin > 63) {
+            if (requestedMin < currentMin || (requestedMin > currentMin && requestedMin > MAX_CONFIGURABLE_MIN_PIN_LENGTH)) {
                 configError = 0x37;
             } else if (forceChangePin && !isFidoPinSet()) {
                 configError = CTAP2_ERR_PIN_NOT_SET;
@@ -3781,9 +3830,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         }
 
         responseBuffer[0] = 0x00;
-        CborEncoder encoder(&responseBuffer[1], 8191);
-        encoder.writeMapHeader(0);
-        sendCtapResponse(channel, CTAPHID_CBOR, responseBuffer, 1 + encoder.getOffset());
+        sendCtapResponse(channel, CTAPHID_CBOR, responseBuffer, 1);
         free(responseBuffer);
         return;
     }
@@ -3925,6 +3972,11 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
 
         bool getModalityOnly = false;
 
+        uint64_t modality = 0x01;
+        size_t subParamsStart = 0;
+        size_t subParamsEnd = 0;
+        uint64_t pinUvAuthProtocol = 0;
+
         for (uint64_t i = 0; i < rootElements; i++) {
             uint8_t keyType;
             uint64_t mapKey;
@@ -3934,13 +3986,14 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
             }
 
             if (mapKey == 0x01) {
-                uint8_t vt; uint64_t modality;
+                uint8_t vt;
                 if (!parser.readTypeAndValue(vt, modality)) parser.skipValue();
             } else if (mapKey == 0x02) {
                 uint8_t vt;
                 if (parser.readTypeAndValue(vt, subCommand)) haveSubCommand = true;
                 else parser.skipValue();
             } else if (mapKey == 0x03) {
+                subParamsStart = parser.getOffset();
                 uint8_t pt; uint64_t pElems;
                 if (parser.readTypeAndValue(pt, pElems) && pt == 5) {
                     for (uint64_t j = 0; j < pElems; j++) {
@@ -3964,9 +4017,10 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
                 } else {
                     parser.skipValue();
                 }
+                subParamsEnd = parser.getOffset();
             } else if (mapKey == 0x04) {
-                uint8_t vt; uint64_t v;
-                if (!parser.readTypeAndValue(vt, v)) parser.skipValue();
+                uint8_t vt;
+                if (!parser.readTypeAndValue(vt, pinUvAuthProtocol)) parser.skipValue();
             } else if (mapKey == 0x05) {
                 if (!parser.readByteString(pinUvAuthParam, sizeof(pinUvAuthParam), pinUvAuthParamLen)) {
                     parser.skipValue();
@@ -4020,11 +4074,32 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
             free(responseBuffer);
             return;
         }
-        if (pinUvAuthParamLen == 0) {
-            uint8_t err = 0x36;
-            sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
-            free(responseBuffer);
-            return;
+        bool needsAuth = subCommand == 0x01 || subCommand == 0x02 || subCommand == 0x04 ||
+                         subCommand == 0x05 || subCommand == 0x06;
+        if (needsAuth) {
+            uint8_t authError = 0x00;
+            if (pinUvAuthParamLen == 0) {
+                authError = 0x36;
+            } else if (pinUvAuthProtocol != 1) {
+                authError = pinUvAuthProtocol == 0 ? 0x14 : 0x02;
+            } else {
+                std::vector<uint8_t> authMessage;
+                authMessage.push_back((uint8_t)modality);
+                authMessage.push_back((uint8_t)subCommand);
+                if (subParamsEnd > subParamsStart) {
+                    authMessage.insert(authMessage.end(), data + 1 + subParamsStart, data + 1 + subParamsEnd);
+                }
+                uint8_t requiredPerm = (ctap2Cmd == 0x40) ? (PIN_PERM_BIO_ENROLL | PIN_PERM_BIO_PREVIEW) : PIN_PERM_BIO_ENROLL;
+                if (!verifyPinUvAuthParamMsg(authMessage.data(), authMessage.size(), pinUvAuthParam, pinUvAuthParamLen, requiredPerm)) {
+                    authError = 0x33;
+                }
+            }
+            if (authError != 0x00) {
+                bioEnrollActive = false;
+                sendCtapResponse(channel, CTAPHID_CBOR, &authError, 1);
+                free(responseBuffer);
+                return;
+            }
         }
 
         if (subCommand == 0x01) {

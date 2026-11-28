@@ -2,6 +2,7 @@
 #include "CryptoManager.h"
 #include "CommsManager.h"
 #include "FingerprintManager.h"
+#include "Base32.h"
 #include "SPIFFS.h"
 #include <ArduinoJson.h>
 #include "Globals.h"
@@ -712,6 +713,20 @@ void resetFailedPinAttempts() {
     xSemaphoreGive(storageMutex);
 }
 
+static void eraseDevicePasskeySecret() {
+    nvs_handle_t h;
+    if (nvs_open("storage", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_erase_key(h, "fido_dk");
+    nvs_erase_key(h, "fido_ks");
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void rotateDeviceSecrets() {
+    rotateStatelessMasterSecret();
+    eraseDevicePasskeySecret();
+}
+
 void factoryResetSystem() {
     xSemaphoreTake(storageMutex, portMAX_DELAY);
     SPIFFS.remove("/passwords.json");
@@ -730,6 +745,7 @@ void factoryResetSystem() {
     SPIFFS.remove("/fido_force_pin.txt");
     SPIFFS.remove("/fido_min_pin.txt");
     SPIFFS.remove("/bio_templates.json");
+    rotateDeviceSecrets();
     xSemaphoreGive(storageMutex);
 
     clearVaultSalt();
@@ -1306,8 +1322,12 @@ bool deleteFidoWebsite(const String &rpId) {
     return ok;
 }
 
-void saveTotpSecret(const String &name, const String &secret) {
-    if (!isStorageKeyLoaded) return;
+bool saveTotpSecret(const String &name, const String &secret) {
+    if (!isStorageKeyLoaded) return false;
+    if (!isUsableTotpSecret(secret.c_str())) {
+        CommsManager::sendError("TOTP", "INVALID_SECRET", "Secret is empty, not Base32 or longer than 64 bytes.");
+        return false;
+    }
 
     xSemaphoreTake(storageMutex, portMAX_DELAY);
     JsonDocument doc;
@@ -1323,7 +1343,7 @@ void saveTotpSecret(const String &name, const String &secret) {
     if (encryptedValue == "") {
         xSemaphoreGive(storageMutex);
         CommsManager::sendError("TOTP", "ENC_FAILED", "Failed to encrypt secret.");
-        return;
+        return false;
     }
 
     doc[name] = encryptedValue;
@@ -1331,13 +1351,14 @@ void saveTotpSecret(const String &name, const String &secret) {
     if (!file) {
         xSemaphoreGive(storageMutex);
         CommsManager::sendError("TOTP", "FILE_WRITE_FAILED", "Unable to save secret.");
-        return;
+        return false;
     }
 
     serializeJson(doc, file);
     file.close();
     xSemaphoreGive(storageMutex);
     CommsManager::sendEvent("TOTP", "SAVED");
+    return true;
 }
 
 String getTotpSecret(const String &name) {
@@ -1540,8 +1561,11 @@ bool importVaultPlaintext(JsonDocument &in, bool overwrite, uint32_t &importedCo
         bool exists = getTotpSecret(name).length() > 0;
         if (exists && !overwrite) { skippedCount++; continue; }
 
-        saveTotpSecret(name, secret);
-        importedCount++;
+        if (saveTotpSecret(name, secret)) {
+            importedCount++;
+        } else {
+            skippedCount++;
+        }
     }
 
     if (in["crypto_alg"].is<int>()) {
@@ -1692,7 +1716,7 @@ void resetFido2System() {
     SPIFFS.remove("/fido_min_pin.txt");
     SPIFFS.remove("/largeblob.bin");
     SPIFFS.remove("/bio_templates.json");
-    rotateStatelessMasterSecret();
+    rotateDeviceSecrets();
     xSemaphoreGive(storageMutex);
     
     clearStorageKey();

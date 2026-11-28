@@ -11,7 +11,9 @@
 #include "mbedtls/asn1write.h"
 #include "mbedtls/error.h"
 #include "mbedtls/version.h"
+#include "mbedtls/platform_util.h"
 #include "StorageManager.h"
+#include "Base32.h"
 #include <Ed25519.h>
 #include <nvs_flash.h>
 #include <nvs.h>
@@ -716,35 +718,10 @@ bool generateAlgSignature(int algId, const String& privateKeyHex, const uint8_t*
     return false;
 }
 
-int decodeBase32(const char* b32, uint8_t* out) {
-    int len = strlen(b32);
-    int buffer = 0;
-    int bitsLeft = 0;
-    int count = 0;
-
-    for (int i = 0; i < len; i++) {
-        uint8_t val = 0;
-        char c = b32[i];
-
-        if (c >= 'A' && c <= 'Z') val = c - 'A';
-        else if (c >= 'a' && c <= 'z') val = c - 'a';
-        else if (c >= '2' && c <= '7') val = c - '2' + 26;
-        else continue;
-
-        buffer = (buffer << 5) | val;
-        bitsLeft += 5;
-
-        if (bitsLeft >= 8) {
-            out[count++] = (buffer >> (bitsLeft - 8)) & 0xFF;
-            bitsLeft -= 8;
-        }
-    }
-    return count;
-}
-
 String generateTOTP(const String& base32Secret, uint32_t unixTime) {
-    uint8_t key[64];
-    int keyLen = decodeBase32(base32Secret.c_str(), key);
+    uint8_t key[TOTP_KEY_MAX_BYTES];
+    int keyLen = decodeBase32(base32Secret.c_str(), key, sizeof(key));
+    if (keyLen <= 0) return String("------");
 
     uint64_t timeStep = unixTime / 30;
     uint8_t timeBytes[8];
@@ -762,6 +739,7 @@ String generateTOTP(const String& base32Secret, uint32_t unixTime) {
     mbedtls_md_hmac_update(&ctx, timeBytes, 8);
     mbedtls_md_hmac_finish(&ctx, hash);
     mbedtls_md_free(&ctx);
+    mbedtls_platform_zeroize(key, sizeof(key));
 
     int offset = hash[19] & 0x0F;
     uint32_t binary = ((hash[offset] & 0x7F) << 24) |

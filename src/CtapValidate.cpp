@@ -284,3 +284,13 @@ uint8_t ctapValidateGetAssertion(const uint8_t *cbor, size_t len) {
     if (!haveRp || !haveCdh) return E_MISSING_PARAMETER;
     return 0;
 }
+
+bool u2fRequestFits(const uint8_t *apdu, size_t len) {
+    if (apdu == nullptr || len < 7) return false;
+    size_t requestDataLen = ((size_t)apdu[5] << 8) | apdu[6];
+    return requestDataLen <= len - 7;
+}
+
+bool u2fKeyHandleFits(size_t requestDataLen, size_t keyHandleLen) {
+    return requestDataLen >= 65 && keyHandleLen <= requestDataLen - 65;
+}

@@ -180,10 +180,36 @@ static void test_mutation_fuzz() {
     printf("    fuzz: %ld validations, %ld accepted\n", total, accepted);
 }
 
+static void test_u2f_lengths() {
+    for (size_t len = 0; len < 7; len++) {
+        B apdu(len, 0);
+        EXPECT_EQ(u2fRequestFits(apdu.data(), apdu.size()), false);
+    }
+    for (size_t framed = 7; framed < 200; framed++) {
+        for (size_t lc = 0; lc < 220; lc++) {
+            B apdu(framed, 0);
+            apdu[5] = lc >> 8;
+            apdu[6] = lc & 0xFF;
+            EXPECT_EQ(u2fRequestFits(apdu.data(), apdu.size()), lc <= framed - 7);
+        }
+    }
+    B huge(80, 0);
+    huge[5] = 0xFF;
+    huge[6] = 0xFF;
+    EXPECT_EQ(u2fRequestFits(huge.data(), huge.size()), false);
+    EXPECT_EQ(u2fRequestFits(nullptr, 100), false);
+    for (size_t lc = 0; lc < 340; lc++) {
+        for (size_t kh = 0; kh < 256; kh++) {
+            EXPECT_EQ(u2fKeyHandleFits(lc, kh), lc >= 65 && 65 + kh <= lc);
+        }
+    }
+}
+
 int main() {
     test_make_credential();
     test_get_assertion();
     test_mutation_fuzz();
+    test_u2f_lengths();
     printf("\n%d assertions passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

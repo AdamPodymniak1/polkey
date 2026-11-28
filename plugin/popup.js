@@ -116,16 +116,43 @@ function getFaviconUrl(domain) {
     return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(clean)}&sz=32`;
 }
 
+function createElement(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = text;
+    return element;
+}
+
+function createFavicon(domain) {
+    const img = createElement('img', 'item-favicon');
+    img.onerror = () => {
+        img.onerror = null;
+        img.src = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='%2300ffff'><circle cx='8' cy='8' r='5'/></svg>";
+    };
+    img.src = getFaviconUrl(String(domain));
+    return img;
+}
+
 function renderStats(total, used, free, usage, passCount, passkeyCount = 0) {
-    document.getElementById('statsVisual').innerHTML = `
-        <div class="progress-bg"><div class="progress-fill" style="width: ${usage}%;"></div></div>
-        <div class="stats-grid">
-            <div><strong>Used:</strong> ${usage}% (${Math.round(used/1024)}KB)</div>
-            <div><strong>Free:</strong> ${Math.round(free/1024)}KB</div>
-            <div><strong>Passwords:</strong> ${passCount}</div>
-            <div><strong>Passkeys:</strong> ${passkeyCount}</div>
-        </div>
-    `;
+    const fill = createElement('div', 'progress-fill');
+    fill.style.width = `${Number(usage) || 0}%`;
+    const bar = createElement('div', 'progress-bg');
+    bar.appendChild(fill);
+
+    const grid = createElement('div', 'stats-grid');
+    [
+        ["Used:", `${usage}% (${Math.round(used / 1024)}KB)`],
+        ["Free:", `${Math.round(free / 1024)}KB`],
+        ["Passwords:", `${passCount}`],
+        ["Passkeys:", `${passkeyCount}`]
+    ].forEach(([label, value]) => {
+        const row = createElement('div');
+        row.appendChild(createElement('strong', '', label));
+        row.appendChild(document.createTextNode(` ${value}`));
+        grid.appendChild(row);
+    });
+
+    document.getElementById('statsVisual').replaceChildren(bar, grid);
 }
 
 function renderFidoCapacity(used, remaining) {
@@ -159,16 +186,14 @@ function renderList(elementId, itemsArray, type) {
         const labelDiv = document.createElement('div');
         labelDiv.className = "item-label";
         
-        const img = document.createElement('img');
-        img.className = "item-favicon";
-        img.src = getFaviconUrl(displayDomain);
-        img.onerror = () => { img.src = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='%2300ffff'><circle cx='8' cy='8' r='5'/></svg>"; };
-        
-        const textSpan = document.createElement('span');
+        const img = createFavicon(displayDomain);
+
+        const textSpan = createElement('span', '', displayLabel);
         if (typeof rawItem === "object" && rawItem.status === "WEAK") {
-            textSpan.innerHTML = `${displayLabel} <span style="color: #ff8800; font-size: 10px; margin-left: 6px; font-weight: bold;">⚠️ WEAK</span>`;
-        } else {
-            textSpan.innerText = displayLabel;
+            const weak = createElement('span', '', '⚠️ WEAK');
+            weak.style.cssText = "color: #ff8800; font-size: 10px; margin-left: 6px; font-weight: bold;";
+            textSpan.appendChild(document.createTextNode(' '));
+            textSpan.appendChild(weak);
         }
         
         labelDiv.appendChild(img);
@@ -233,7 +258,8 @@ function renderTotpList(codesObj) {
         
         const label = document.createElement('div');
         label.className = "item-label";
-        label.innerHTML = `<img class="item-favicon" src="${getFaviconUrl(name)}" onerror="this.src='data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22 fill=%22%2300ffff%22><circle cx=%228%22 cy=%228%22 r=%225%22/></svg>'"><span>${name}</span>`;
+        label.appendChild(createFavicon(name));
+        label.appendChild(createElement('span', '', name));
         
         const actionArea = document.createElement('div');
         actionArea.style.display = "flex"; actionArea.style.alignItems = "center"; actionArea.style.gap = "8px";
@@ -508,7 +534,8 @@ if (copyRevealedPassBtn) {
     };
 }
 
-chrome.runtime.onMessage.addListener((message) => {
+chrome.runtime.onMessage.addListener((message, sender) => {
+    if (!VaultSecurity.isExtensionPage(sender)) return;
     if (message.target === "popup" && message.type === "BACKUP_PROGRESS") {
         setBackupStatus(`${message.message} (${message.percent}%)`, "#00ffff");
         return;
@@ -565,7 +592,10 @@ chrome.runtime.onMessage.addListener((message) => {
                 document.getElementById('btnListFido').click();
             } else if (json.module === "SYS" && json.event === "DIAGNOSTICS_COMPLETE" && json.data) {
                 const ul = document.getElementById('diagVisual');
-                ul.innerHTML = `<li><span class="test-pass">✔️</span> Diagnostics Passed (${json.data.passed}/${json.data.total})</li>`;
+                const result = createElement('li');
+                result.appendChild(createElement('span', 'test-pass', '✔️'));
+                result.appendChild(document.createTextNode(` Diagnostics Passed (${json.data.passed}/${json.data.total})`));
+                ul.replaceChildren(result);
             } else if (json.module === "PASS" && json.event === "UPDATED") {
                 showMsg("Password updated successfully!", "lime");
                 document.getElementById('btnListPass').click();
@@ -620,6 +650,8 @@ chrome.runtime.onMessage.addListener((message) => {
                     pinErr.innerText = "Wrong PIN - " + json.message;
                     setTimeout(() => { if (pinErr) pinErr.innerText = ""; }, 3500);
                 }
+            } else if (json.error_code === "INVALID_SECRET") {
+                showMsg("Invalid TOTP secret.", "orange");
             } else if (json.error_code === "PIN_CHANGE_REQ") {
                 showMsg("PIN change required. Change your PIN first.", "orange");
             } else {

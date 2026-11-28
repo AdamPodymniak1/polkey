@@ -44,7 +44,6 @@ bool generateMlDsaKeyPair(int algId, uint8_t* privKeyOut, uint8_t* pubKeyOut);
 bool mldsa_sign(int algId, uint8_t* sigOut, size_t* sigLen, const uint8_t* hash, size_t hashLen, const uint8_t* privKey);
 bool generateAlgSignature(int algId, const String &privateKeyHex, const uint8_t *hash, size_t hashLen, uint8_t **sigOut, size_t *sigLen);
 
-int decodeBase32(const char* b32, uint8_t* out);
 String generateTOTP(const String& base32Secret, uint32_t unixTime);
 
 enum { FIDO_KEY_SRC_LEGACY_MAC = 0, FIDO_KEY_SRC_NVS_SECRET = 1, FIDO_KEY_SRC_EFUSE_HMAC = 2 };

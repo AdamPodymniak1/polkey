@@ -1,3 +1,5 @@
+importScripts("security.js");
+
 chrome.runtime.onInstalled.addListener(async () => {
     chrome.contextMenus.create({
         id: "get-esp32-password",
@@ -15,39 +17,33 @@ chrome.runtime.onInstalled.addListener(async () => {
         for (const tab of tabs) {
             chrome.scripting.executeScript({
                 target: { tabId: tab.id },
-                files: ["content.js"]
+                files: ["security.js", "content.js"]
             }).catch(() => {});
         }
     } catch(e) {}
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-    if (!tab || !tab.url) return;
-    try {
-        let url = new URL(tab.url);
-        let domain = url.hostname || (url.protocol === "file:" ? "localfile" : null);
-        if (!domain) return;
+    if (!tab || !tab.id) return;
+    let messageType = null;
+    if (info.menuItemId === "get-esp32-password") {
+        messageType = "GET_PASSWORD";
+    } else if (info.menuItemId === "generate-esp32-password") {
+        messageType = "AUTO_GENERATE";
+    }
 
-        let messageType = null;
-        if (info.menuItemId === "get-esp32-password") {
-            messageType = "GET_PASSWORD";
-        } else if (info.menuItemId === "generate-esp32-password") {
-            messageType = "AUTO_GENERATE";
-        }
-
-        if (messageType) {
-            chrome.tabs.sendMessage(tab.id, {
-                type: "ASK_LOGIN_THEN_ACTION",
-                action: messageType,
-                domain: domain
-            }).catch(() => {
-                if (chrome.action.openPopup) chrome.action.openPopup().catch(() => {});
-            });
-        }
-    } catch(e) {}
+    if (messageType) {
+        chrome.tabs.sendMessage(tab.id, {
+            type: "ASK_LOGIN_THEN_ACTION",
+            action: messageType
+        }).catch(() => {
+            if (chrome.action.openPopup) chrome.action.openPopup().catch(() => {});
+        });
+    }
 });
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender) => {
+    if (!VaultSecurity.isExtensionPage(sender)) return;
     if (message.target === "background" && message.type === "STATE_CHANGED") {
         if (message.authState === "AWAITING_FINGERPRINT") {
             chrome.action.setBadgeText({ text: "TOUCH" });
@@ -59,23 +55,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         } else {
             chrome.action.setBadgeText({ text: "" });
         }
-    } else if (message.target === "dashboard") {
-        if (sender && sender.tab) {
-            message.senderTabId = sender.tab.id;
-            chrome.tabs.query({ url: chrome.runtime.getURL("dashboard.html") }, (tabs) => {
-                if (tabs.length > 0) {
-                    chrome.tabs.sendMessage(tabs[0].id, message, (response) => {
-                        if (chrome.runtime.lastError) sendResponse(null);
-                        else sendResponse(response);
-                    });
-                } else {
-                    sendResponse(null);
-                }
-            });
-            return true; 
-        }
-    } else if (message.target === "content" && message.recipientTabId) {
-        chrome.tabs.sendMessage(message.recipientTabId, message);
     }
 });
 

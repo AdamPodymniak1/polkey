@@ -5,5 +5,7 @@
 
 uint8_t ctapValidateMakeCredential(const uint8_t *cbor, size_t len);
 uint8_t ctapValidateGetAssertion(const uint8_t *cbor, size_t len);
+bool u2fRequestFits(const uint8_t *apdu, size_t len);
+bool u2fKeyHandleFits(size_t requestDataLen, size_t keyHandleLen);
 
 #endif

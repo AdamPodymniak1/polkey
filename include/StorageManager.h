@@ -48,7 +48,7 @@ bool saveBioTemplateName(uint8_t templateId, const String &friendlyName);
 void listFidoWebsites();
 bool deleteFidoWebsite(const String &rpId);
 
-void saveTotpSecret(const String &name, const String &secret);
+bool saveTotpSecret(const String &name, const String &secret);
 String getTotpSecret(const String &name);
 void handleTotpGetAll(uint32_t currentEpoch);
 bool deleteTotpSecret(const String &name);

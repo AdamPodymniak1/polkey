@@ -30,8 +30,8 @@ validate: test_ctap_validate
 STORAGE_SRC = test_storage.cpp mocks.cpp ../../src/Globals.cpp
 STORAGE_FLAGS = -DARDUINO=10800 -I$(JSON)
 
-test_storage: $(STORAGE_SRC) ../../src/StorageManager.cpp ../../include/StorageManager.h
-	$(CXX) $(CXXFLAGS) $(STORAGE_FLAGS) $(STORAGE_SRC) ../../src/StorageManager.cpp -o $@ -lcrypto
+test_storage: $(STORAGE_SRC) ../../src/StorageManager.cpp ../../include/StorageManager.h ../../src/Base32.cpp
+	$(CXX) $(CXXFLAGS) $(STORAGE_FLAGS) $(STORAGE_SRC) ../../src/StorageManager.cpp ../../src/Base32.cpp -o $@ -lcrypto
 
 storage: test_storage
 	$(ASAN_ENV) ./test_storage
