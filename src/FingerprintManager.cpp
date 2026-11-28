@@ -182,6 +182,7 @@ bool enrollFingerprint(uint8_t id) {
     xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
     finger.emptyDatabase();
     xSemaphoreGive(fingerprintMutex);
+    invalidateFingerprintCount();
 
     int p = -1;
 
@@ -426,6 +427,7 @@ void deleteAllFingerprints() {
     xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
     finger.emptyDatabase();
     xSemaphoreGive(fingerprintMutex);
+    invalidateFingerprintCount();
     fingerprintKeepAlive();
 #endif
 }

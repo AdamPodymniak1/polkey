@@ -629,6 +629,28 @@ static void test_stateless_name_truncation_keeps_utf8_valid() {
     EXPECT(n.s == std::string(30, 'a'));
 }
 
+static void test_stateless_unwrap_by_rp_hash() {
+    uint8_t uid[16];
+    for (int i = 0; i < 16; i++) uid[i] = (uint8_t)i;
+    std::string priv = hexRepeat("11", 32);
+    uint8_t cred[224];
+    size_t len = 0;
+    EXPECT(wrapCred("example.com", uid, sizeof(uid), "alice", priv.c_str(), -7, cred, sizeof(cred), len));
+    uint8_t good[32], bad[32];
+    unsigned int l = 32;
+    EVP_Digest("example.com", 11, good, &l, EVP_sha256(), nullptr);
+    EVP_Digest("example.org", 11, bad, &l, EVP_sha256(), nullptr);
+    String u, n, p;
+    int alg = 0;
+    EXPECT(unwrapStatelessCredentialByHash(cred, len, good, u, n, p, alg));
+    EXPECT(alg == -7 && p == priv.c_str());
+    EXPECT(!unwrapStatelessCredentialByHash(cred, len, bad, u, n, p, alg));
+    EXPECT(!unwrapStatelessCredentialByHash(cred, len - 16, good, u, n, p, alg));
+    EXPECT(!unwrapStatelessCredentialByHash(cred, 10, good, u, n, p, alg));
+    cred[20] ^= 1;
+    EXPECT(!unwrapStatelessCredentialByHash(cred, len, good, u, n, p, alg));
+}
+
 static void test_stateless_rotation_invalidates_credentials() {
     std::string priv = hexRepeat("8e", 32);
     Bytes uid = seqBytes(8);
@@ -1033,6 +1055,7 @@ int main() {
     RUN(test_stateless_forged_authentic_blobs);
     RUN(test_stateless_layout_is_pinned);
     RUN(test_stateless_name_truncation_keeps_utf8_valid);
+    RUN(test_stateless_unwrap_by_rp_hash);
     RUN(test_stateless_rotation_invalidates_credentials);
     RUN(test_pin_and_failure_counter_records);
     RUN(test_pin_record_is_salted_kdf);

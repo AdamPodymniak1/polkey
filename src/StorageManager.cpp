@@ -1921,10 +1921,10 @@ bool wrapStatelessCredential(const String &rpId, const uint8_t *userId, size_t u
     return true;
 }
 
-bool unwrapStatelessCredential(const uint8_t *credId, size_t credIdLen, const String &rpId,
-                               String &outUserIdHex, String &outUserName,
-                               String &outPrivateKeyHex, int &outAlgId) {
-    if (!credId || credIdLen < 16 + 16 + 32) return false;
+bool unwrapStatelessCredentialByHash(const uint8_t *credId, size_t credIdLen, const uint8_t rpIdHash[32],
+                                     String &outUserIdHex, String &outUserName,
+                                     String &outPrivateKeyHex, int &outAlgId) {
+    if (!credId || !rpIdHash || credIdLen < 16 + 16 + 32) return false;
 
     size_t encryptedLen = credIdLen - 48;
     if (encryptedLen % 16 != 0) return false;
@@ -1963,8 +1963,7 @@ bool unwrapStatelessCredential(const uint8_t *credId, size_t credIdLen, const St
     secureZero(aesKey, 32);
 
     bool ok = false;
-    uint8_t expectedRpHash[32];
-    sha256Of((const uint8_t*)rpId.c_str(), rpId.length(), expectedRpHash);
+    const uint8_t *expectedRpHash = rpIdHash;
 
     bool isV1 = encryptedLen >= 4 && memcmp(plaintext, "STAT", 4) == 0;
     bool isV2 = encryptedLen >= 4 && memcmp(plaintext, "STA2", 4) == 0;
@@ -2010,6 +2009,14 @@ bool unwrapStatelessCredential(const uint8_t *credId, size_t credIdLen, const St
     secureZero(plaintext, encryptedLen);
     free(plaintext);
     return ok;
+}
+
+bool unwrapStatelessCredential(const uint8_t *credId, size_t credIdLen, const String &rpId,
+                               String &outUserIdHex, String &outUserName,
+                               String &outPrivateKeyHex, int &outAlgId) {
+    uint8_t rpIdHash[32];
+    sha256Of((const uint8_t*)rpId.c_str(), rpId.length(), rpIdHash);
+    return unwrapStatelessCredentialByHash(credId, credIdLen, rpIdHash, outUserIdHex, outUserName, outPrivateKeyHex, outAlgId);
 }
 
 static void getStatelessMasterSecret(uint8_t secretOut[32]) {
