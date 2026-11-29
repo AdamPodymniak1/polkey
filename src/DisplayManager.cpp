@@ -1,4 +1,5 @@
 #include "DisplayManager.h"
+#include "FeatureConfig.h"
 #include "Globals.h"
 
 #if FEATURE_OLED
@@ -12,6 +13,13 @@ static String activeLine2 = "";
 static unsigned long animStartMs = 0;
 static bool isEssential = false;
 static TaskHandle_t displayTaskHandle = NULL;
+
+static void drawBuildBanner() {
+#ifdef BUILD_BANNER
+    u8g2.setFont(u8g2_font_micro_tr);
+    u8g2.drawStr(110, 6, BUILD_BANNER);
+#endif
+}
 
 // Continuous render loop for the OLED display.
 void displayRenderTask(void *pvParameters) {
@@ -32,6 +40,7 @@ void displayRenderTask(void *pvParameters) {
             t1 = "";
             t2 = "";
             u8g2.clearBuffer();
+            drawBuildBanner();
             u8g2.sendBuffer();
             xSemaphoreGive(displayMutex);
             vTaskDelay(100 / portTICK_PERIOD_MS);
@@ -41,6 +50,7 @@ void displayRenderTask(void *pvParameters) {
         // If there is no active text, keep screen cleared to prevent burn-in
         if (t1.length() == 0 && t2.length() == 0) {
             u8g2.clearBuffer();
+            drawBuildBanner();
             u8g2.sendBuffer();
             xSemaphoreGive(displayMutex);
             vTaskDelay(100 / portTICK_PERIOD_MS);
@@ -77,6 +87,8 @@ void displayRenderTask(void *pvParameters) {
         // Draw primary text
         if (t1.length() > 0) u8g2.drawStr(x1, 15, t1.c_str());
         if (t2.length() > 0) u8g2.drawStr(x2, 28, t2.c_str());
+
+        drawBuildBanner();
         
         u8g2.sendBuffer();
         xSemaphoreGive(displayMutex);

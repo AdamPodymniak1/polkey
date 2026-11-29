@@ -27,6 +27,12 @@
     <div class="status-bar">
         <button id="connectBtn">Connect Hardware</button>
     </div>
+    <div id="pairingPanel" style="display: none; border: 1px solid #ffaa00; padding: 10px; margin-bottom: 10px;">
+        <div id="pairingMessage"></div>
+        <div id="pairingCode" style="font: bold 24px monospace; color: #ffaa00; margin: 8px 0;"></div>
+        <button id="pairingConfirm">Codes match, pair</button>
+        <button id="pairingReject">Cancel</button>
+    </div>
     <div id="terminal"></div>
     <input type="password" id="input" placeholder="Type command..." autocomplete="off" disabled>
     <button id="sendBtn" disabled>Send</button>

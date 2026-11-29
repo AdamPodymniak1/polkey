@@ -4,6 +4,8 @@
 #include "CryptoManager.h"
 #include "StorageManager.h"
 #include "CommsManager.h"
+#include "FIDO2Manager.h"
+#include "TouchControl.h"
 #include <ArduinoJson.h>
 #include <vector>
 
@@ -209,6 +211,7 @@ static bool waitForSensorState(uint8_t wanted) {
         xSemaphoreGive(fingerprintMutex);
         fingerprintKeepAlive();
         if (state == wanted) return true;
+        if (touchSerialState() != TOUCH_SERIAL_ACTIVE) return false;
         vTaskDelay(50 / portTICK_PERIOD_MS);
     }
     return false;
@@ -223,6 +226,7 @@ static bool convertSample(uint8_t slot) {
 
 static bool failEnrollment(const char *message, const char *reason, String &errorOut) {
     errorOut = reason;
+    touchEndSerial();
     setFingerprintLed(false);
     showDisplayMessage(1, message, "", 3000);
     return false;
@@ -234,6 +238,10 @@ bool enrollFingerprint(String &errorOut) {
     errorOut = "NO_SENSOR";
     return false;
 #else
+    if (!touchBeginSerial(TOUCH_ENROLL_MS)) {
+        errorOut = "TOUCH_BUSY";
+        return false;
+    }
     if (!fingerprintPowerOn()) return failEnrollment("SENSOR ERROR!", "SENSOR_ERROR", errorOut);
     setFingerprintLed(true);
 
@@ -264,159 +272,78 @@ bool enrollFingerprint(String &errorOut) {
     if (rc != FINGERPRINT_OK) return failEnrollment("STORE FAILED", "STORE_FAILED", errorOut);
 
     saveBioTemplateName(id, "Finger " + String(id));
+    touchEndSerial();
     setFingerprintLed(false);
     showDisplayMessage(1, "STORED OK", "", 2000);
     return true;
 #endif
 }
 
-void updateFingerprintAsync() {
-    fingerprintPowerIdleCheck();
-    if (currentCommandState != STATE_AWAITING_FINGERPRINT && currentCommandState != STATE_AWAITING_FINGERPRINT_UPDATE && currentCommandState != STATE_AWAITING_FINGERPRINT_SHOW) return;
+static bool awaitingRelease() {
+    return currentCommandState == STATE_AWAITING_FINGERPRINT ||
+           currentCommandState == STATE_AWAITING_FINGERPRINT_UPDATE ||
+           currentCommandState == STATE_AWAITING_FINGERPRINT_SHOW;
+}
 
-#if AUTH_BUTTON_ONLY
-    if (digitalRead(AUTH_BUTTON_PIN) == LOW) {
-        while(digitalRead(AUTH_BUTTON_PIN) == LOW) { vTaskDelay(50 / portTICK_PERIOD_MS); }
-        if (currentCommandState == STATE_AWAITING_FINGERPRINT_UPDATE) {
-            deletePassword(pendingWebsite, pendingLogin);
-            if (savePassword(pendingWebsite, pendingLogin, pendingPasswordToSave)) {
-                CommsManager::sendEvent("PASS", "UPDATED");
-                showDisplayMessage(1, "UPDATED!", "", 2000);
-            } else {
-                CommsManager::sendError("PASS", "UPDATE_FAILED");
-            }
-            secureWipe(pendingWebsite);
-            secureWipe(pendingLogin);
-            secureWipe(pendingPasswordToSave);
-            currentCommandState = STATE_READY;
-            return;
+void cancelPendingRelease() {
+    if (!awaitingRelease()) return;
+    secureWipe(pendingPasswordToTransmit);
+    secureWipe(pendingPasswordToSave);
+    secureWipe(pendingWebsite);
+    secureWipe(pendingLogin);
+    currentCommandState = STATE_READY;
+    touchEndSerial();
+    setFingerprintLed(false);
+}
+
+static void completePendingRelease() {
+    if (currentCommandState == STATE_AWAITING_FINGERPRINT_UPDATE) {
+        deletePassword(pendingWebsite, pendingLogin);
+        if (savePassword(pendingWebsite, pendingLogin, pendingPasswordToSave)) {
+            CommsManager::sendEvent("PASS", "UPDATED");
+            showDisplayMessage(1, "UPDATED!", "", 0);
+        } else {
+            CommsManager::sendError("PASS", "UPDATE_FAILED");
         }
-        if (currentCommandState == STATE_AWAITING_FINGERPRINT_SHOW) {
-            JsonDocument data;
-            data["site"] = pendingWebsite;
-            data["login"] = pendingLogin;
-            data["password"] = pendingPasswordToTransmit;
-            CommsManager::sendEvent("PASS", "DISPLAYED", &data);
-
-            secureWipe(pendingPasswordToTransmit);
-            secureWipe(pendingWebsite);
-            secureWipe(pendingLogin);
-            currentCommandState = STATE_READY;
-
-            showDisplayMessage(1, "DISPLAYED!", "", 2000);
-            return;
-        }
+    } else if (currentCommandState == STATE_AWAITING_FINGERPRINT_SHOW) {
+        JsonDocument data;
+        data["site"] = pendingWebsite;
+        data["login"] = pendingLogin;
+        data["password"] = pendingPasswordToTransmit;
+        CommsManager::sendEvent("PASS", "DISPLAYED", &data);
+        showDisplayMessage(1, "DISPLAYED!", "", 0);
+    } else {
         JsonDocument data;
         data["password"] = pendingPasswordToTransmit;
         CommsManager::sendEvent("PASS", "TRANSMITTED", &data);
-
-        secureWipe(pendingPasswordToTransmit);
-        currentCommandState = STATE_READY;
-
         showDisplayMessage(1, "TRANSMITTED!", "", 0);
     }
-#else
-    fingerprintPowerOn();
-    xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
-    uint8_t imageResult = finger.getImage();
-    xSemaphoreGive(fingerprintMutex);
+    cancelPendingRelease();
+}
 
-    for (uint8_t retry = 0; retry < 3 && imageResult != FINGERPRINT_OK && imageResult != FINGERPRINT_NOFINGER; retry++) {
-        vTaskDelay(50 / portTICK_PERIOD_MS);
-        xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
-        imageResult = finger.getImage();
-        xSemaphoreGive(fingerprintMutex);
+void updateFingerprintAsync() {
+    fingerprintPowerIdleCheck();
+    if (!awaitingRelease()) return;
+
+    TouchSerialState state = touchSerialState();
+    if (state != TOUCH_SERIAL_ACTIVE) {
+        const char *reason = (state == TOUCH_SERIAL_CONFLICT) ? "TOUCH_CANCELLED" : "TOUCH_TIMEOUT";
+        cancelPendingRelease();
+        CommsManager::sendError("AUTH", reason);
+        showDisplayMessage(1, reason, "", 0);
+        return;
     }
 
-    if (imageResult == FINGERPRINT_OK) {
-        xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
-        uint8_t tzResult = finger.image2Tz();
-        xSemaphoreGive(fingerprintMutex);
-
-        if (tzResult == FINGERPRINT_OK) {
-            xSemaphoreTake(fingerprintMutex, portMAX_DELAY);
-            uint8_t searchResult = finger.fingerSearch();
-            uint16_t matchConfidence = finger.confidence;
-            xSemaphoreGive(fingerprintMutex);
-
-            if (searchResult == FINGERPRINT_OK) {
-                if (matchConfidence == lastConfidenceScore && matchConfidence > 0) {
-                    showDisplayMessage(1, "REPLAY DETECTED", "", 2000);
-                    CommsManager::sendError("AUTH", "REPLAY_DETECTED");
-                    currentCommandState = STATE_READY;
-                    setFingerprintLed(false);
-                    return;
-                }
-                lastConfidenceScore = matchConfidence;
-
-                if (matchConfidence > 50) {
-                    if (currentCommandState == STATE_AWAITING_FINGERPRINT_UPDATE) {
-                        deletePassword(pendingWebsite, pendingLogin);
-                        if (savePassword(pendingWebsite, pendingLogin, pendingPasswordToSave)) {
-                            CommsManager::sendEvent("PASS", "UPDATED");
-                            showDisplayMessage(1, "UPDATED!", "", 2000);
-                        } else {
-                            CommsManager::sendError("PASS", "UPDATE_FAILED");
-                        }
-                        secureWipe(pendingWebsite);
-                        secureWipe(pendingLogin);
-                        secureWipe(pendingPasswordToSave);
-                        currentCommandState = STATE_READY;
-                        setFingerprintLed(false);
-                        return;
-                    }
-                    if (currentCommandState == STATE_AWAITING_FINGERPRINT_SHOW) {
-                        JsonDocument data;
-                        data["site"] = pendingWebsite;
-                        data["login"] = pendingLogin;
-                        data["password"] = pendingPasswordToTransmit;
-                        CommsManager::sendEvent("PASS", "DISPLAYED", &data);
-
-                        secureWipe(pendingPasswordToTransmit);
-                        secureWipe(pendingWebsite);
-                        secureWipe(pendingLogin);
-                        currentCommandState = STATE_READY;
-                        setFingerprintLed(false);
-
-                        showDisplayMessage(1, "DISPLAYED!", "", 0);
-
-                        unsigned long startWait = millis();
-                        while (millis() - startWait < 1200) { vTaskDelay(10 / portTICK_PERIOD_MS); }
-
-                        showDisplayMessage(1, "Logged In", "", 0);
-                        return;
-                    }
-                    
-                    JsonDocument data;
-                    data["password"] = pendingPasswordToTransmit;
-                    CommsManager::sendEvent("PASS", "TRANSMITTED", &data);
-
-                    secureWipe(pendingPasswordToTransmit);
-                    currentCommandState = STATE_READY;
-                    setFingerprintLed(false);
-
-                    showDisplayMessage(1, "TRANSMITTED!", "", 0);
-
-                    unsigned long startWait = millis();
-                    while (millis() - startWait < 1200) { vTaskDelay(10 / portTICK_PERIOD_MS); }
-
-                    showDisplayMessage(1, "Logged In", "", 0);
-                } else {
-                    showDisplayMessage(1, "Try again", "", 1000);
-                    CommsManager::sendError("AUTH", "LOW_CONFIDENCE");
-                }
-            } else {
-                showDisplayMessage(1, "Unknown Finger", "", 2000);
-                CommsManager::sendError("AUTH", "UNKNOWN_FINGER");
-            }
-        } else {
-            vTaskDelay(500 / portTICK_PERIOD_MS);
+    int failuresBefore = getFailedUvAttempts();
+    if (!fidoVerifyFingerprint(false)) {
+        if (getFailedUvAttempts() > failuresBefore) {
+            CommsManager::sendError("AUTH", "UNKNOWN_FINGER");
+            vTaskDelay(1000 / portTICK_PERIOD_MS);
         }
-    } 
-    else if (imageResult != FINGERPRINT_NOFINGER) {
-        vTaskDelay(500 / portTICK_PERIOD_MS);
+        return;
     }
-#endif
+    if (touchSerialState() != TOUCH_SERIAL_ACTIVE) return;
+    completePendingRelease();
 }
 
 void deleteAllFingerprints() {

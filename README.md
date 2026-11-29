@@ -10,7 +10,7 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 
 ### Chrome Extension Integration
 
-* **WebSerial Hardware Link:** Establishes an encrypted WebSerial connection directly with the ESP32-S3 board through `dashboard.html` using ECDH P-256 key exchange and AES-GCM encryption.
+* **WebSerial Hardware Link:** Establishes an authenticated, encrypted WebSerial connection with the ESP32-S3 board through `dashboard.html`. The device signs the ECDH P-256 key exchange with its own identity key, the extension remembers that key after you compare the pairing code shown on the OLED, and every message is protected with AES-256-GCM with separate keys and counters per direction.
 
 
 * **Context Menu Autofill:** Right-click context menu options to autofill saved credentials or automatically generate and save new passwords for the active domain.
@@ -19,10 +19,10 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 * **Live TOTP Dashboard:** Displays dynamic 6-digit TOTP codes with a 30-second progress timer and one-click copy-to-clipboard functionality.
 
 
-* **Vault & Key Management:** Search, add, and delete stored passwords, FIDO2 passkeys, and TOTP secrets directly from the browser popup.
+* **Vault & Key Management:** Search, add, and delete stored passwords, FIDO2 passkeys, and TOTP secrets directly from the browser popup. Site icons are generated locally; the extension does not ask any external service for them.
 
 
-* **Biometric & Hardware Notifications:** Prompts badge alerts (`TOUCH`) and open popups whenever physical fingerprint approval is required by the ESP32 hardware.
+* **Biometric & Hardware Notifications:** Prompts badge alerts (`TOUCH`) and open popups whenever physical approval is required by the ESP32 hardware, and shows why a request failed (timeout, conflict, PIN delay, modified storage).
 
 
 * **Hardware Administration & Diagnostics:** Trigger fingerprint enrollments, change default FIDO2 cryptographic algorithms, or run automated subsystem diagnostics from the settings tab.
@@ -31,31 +31,34 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 
 ### Advanced Cryptography & FIDO2
 
-* **FIDO2 & WebAuthn:** Supports MakeCredential and GetAssertion flows, Resident Passkeys, and the CTAP2 HID protocol. Passes the open-source [`solokeys/fido2-tests`](https://github.com/solokeys/fido2-tests) compliance suite (194 passed, 8 skipped as Trezor- or NFC-only; run on 2026-11-29 with a fingerprint-variant test build that simulates user presence, using a locally adjusted copy of the suite). It is **not certified** by the FIDO Alliance and has not been run against the official FIDO Alliance Conformance Tools.
+* **FIDO2 & WebAuthn:** Supports MakeCredential and GetAssertion flows, Resident Passkeys, and the CTAP2 HID protocol. Passes the open-source [`solokeys/fido2-tests`](https://github.com/solokeys/fido2-tests) compliance suite (194 passed, 8 skipped as Trezor- or NFC-only; run on 2026-11-29 with the `pm-fp-oled-test` build, which simulates user presence, using a locally adjusted copy of the suite). It is **not certified** by the FIDO Alliance and has not been run against the official FIDO Alliance Conformance Tools.
 
 
 * **Post-Quantum Ready:** Implements ML-DSA (44, 65, 87), using the C implementation from the [PQClean](https://github.com/PQClean/PQClean) project (archived upstream, kept deliberately), alongside standard algorithms (ES256, Ed25519, RS256).
 
 
-* **FIDO2 Extensions:** Supports the `hmac-secret` extension for offline login environments like Windows Hello.
+* **FIDO2 Extensions:** Supports `hmac-secret` (used for offline login environments like Windows Hello), `credProtect`, `credBlob` and large blobs. PIN/UV tokens obtained with permissions are limited to those permissions, bound to the relying party, and short-lived.
+
+
+* **Per-Credential Signature Counters:** Each credential has its own counter, so services cannot correlate activity.
 
 
 * **Backwards Compatibility:** Includes support for legacy U2F protocols.
 
 
-* **Dynamic Custom AAGUID:** Hardware-derived Authenticator Attestation GUID.
+* **Fixed AAGUID:** Every device reports the same model identifier (`2bdfc868-9311-6a28-ec2a-83dbb1d42ad7`), so websites cannot use it to tell units apart.
 
 
 
 ### Secure Vault & Storage
 
-* **Hardware Password Manager:** Store credentials encrypted with AES-GCM.
+* **Hardware Password Manager:** Store credentials encrypted with AES-GCM; each ciphertext is bound to its site and login. Generated passwords are drawn without modulo bias.
 
 
 * **TOTP Authenticator:** Generate time-based 6-digit codes via a standard HMAC-SHA1 moving counter (secrets of up to 64 bytes).
 
 
-* **Protected Storage:** Pure binary and JSON-based EEPROM/SPIFFS storage for FIDO2 keys and passwords.
+* **Protected Storage:** Pure binary and JSON-based EEPROM/SPIFFS storage for FIDO2 keys and passwords. Hashes kept in NVS detect files changed outside the firmware; the device then accepts only a reset.
 
 
 * **PBKDF2 Derivation:** Master PIN securely derived using PBKDF2 with strict iteration limits.
@@ -64,10 +67,13 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 
 ### Biometric & Hardware Security
 
-* **Biometric User Verification (UV):** Fingerprint enrollment and verification tied directly to credential access and FIDO2 assertions. Enrolling stores the finger in a free slot and keeps the existing ones. After 8 failed attempts fingerprint verification is blocked until the correct PIN is entered; a touch is still accepted to select the key, so that the PIN prompt can be reached.
+* **Biometric User Verification (UV):** Fingerprint enrollment and verification tied directly to credential access and FIDO2 assertions. Enrolling stores the finger in a free slot and keeps the existing ones; adding another finger first requires a touch with an enrolled one. A fingerprint cannot obtain permission to manage fingerprints or change authenticator settings; that needs the PIN. After 8 failed attempts fingerprint verification is blocked until the correct PIN is entered; a touch is still accepted to select the key, so that the PIN prompt can be reached.
 
 
-* **Brute-Force Protection:** Secure wipe triggered automatically after 10 invalid PIN attempts. Every reset, including this wipe, invalidates all previously registered FIDO credentials.
+* **Brute-Force Protection:** An attempt is counted before it is checked. Over serial, after 3 wrong PINs every further attempt is delayed (up to 30 s) and needs a touch, and the screen warns before the attempt that can wipe the device. A secure wipe is triggered after 10 invalid PIN attempts. Every reset, including this wipe, invalidates all previously registered FIDO credentials.
+
+
+* **Physical Confirmation:** Releasing, changing, deleting, exporting and importing data, changing the PIN, purging and factory reset all require a touch. Only one operation can wait for the sensor at a time; if a FIDO request and a serial request collide, both are cancelled. The OLED shows the operation and the site.
 
 
 * **Hardware TRNG:** Keys, salts, nonces and secrets come from the ESP32-S3 hardware random number generator (`esp_random` / `esp_fill_random`). The firmware does not use Wi-Fi or Bluetooth, so radio noise is **not** an entropy source here. Instead, `setup()` calls `bootloader_random_enable()` before any key material is generated, which feeds the generator with internal noise sampled by the SAR ADC and stays enabled while the firmware runs. The chip also mixes in its always-on 8 MHz internal oscillator as a secondary source. The SAR ADC is therefore reserved: call `bootloader_random_disable()` before adding any code that uses the ADC, Wi-Fi or Bluetooth (see the [ESP-IDF RNG documentation](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/system/random.html)). Output quality has not been independently measured on this hardware.
@@ -78,10 +84,10 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 
 ## How It Works
 
-1. **Hardware Connection & Handshake:** Opening the terminal establishes a WebSerial serial connection with the ESP32-S3. The extension and hardware execute an ECDH key exchange to encrypt all serial communication with AES-GCM.
+1. **Hardware Connection & Pairing:** Opening the terminal establishes a WebSerial connection with the ESP32-S3, and both sides set up an encrypted tunnel. On the first connection, or after a factory reset, compare the pairing code in the terminal tab with the one on the device and confirm. Plain-text commands are rejected.
 
 
-2. **Authentication:** The user unlocks the vault by submitting the master PIN in the popup; a fingerprint cannot unlock it. Fingerprint (or button) approval on the device is requested separately for operations such as releasing a password.
+2. **Authentication:** The user unlocks the vault by submitting the master PIN in the popup; a fingerprint cannot unlock it. Fingerprint (or button) approval on the device is requested separately for sensitive operations. The session ends after 5 minutes of inactivity or when the port is closed.
 
 
 3. **Password Autofill:** When visiting a website, right-clicking on an input field allows you to select **Autofill Saved Password** or **Generate ESP32 Password & Save**. The extension requests the credential from the ESP32-S3 over the secure tunnel and automatically fills in the password input on the active page. Autofill works only on HTTPS pages, `localhost` and local files, fills the form that was right-clicked, and is abandoned if the tab has moved to another page before the password arrives.
@@ -175,8 +181,21 @@ pio run -e fido-btn-nooled -t upload     # example: FIDO-only, button, no OLED
 pio run -e pm-fp-oled -t upload          # full device (same as the default esp32s3 env)
 ```
 
-`esp32s3` is the full device; `esp32s3-bench` is the full device plus the bench-only attestation provisioning command.
-The flags are defined in `include/FeatureConfig.h` and can also be passed as `-D` options.
+`esp32s3` is the full device. The flags are defined in `include/FeatureConfig.h`.
+
+The remaining environments are **not releases** and show `TEST` or `DEV` on the screen:
+
+| Environment | Purpose |
+|---|---|
+| `esp32s3-bench` | full device plus the attestation provisioning command |
+| `pm-fp-oled-test`, `pm-btn-oled-test` | automated tests: touch and fingerprint checks are skipped |
+| `esp32s3-debug` | FIDO debug logs on the USB serial port |
+
+The test, provisioning and debug flags are refused (`#error`) outside these environments, so a stray `PLATFORMIO_BUILD_FLAGS` variable cannot weaken a release.
+
+Before every build `scripts/check_dependencies.py` compares the libraries in `lib/` and the downloaded dependencies with `scripts/dependency_hashes.json`. After a deliberate library update run `python scripts/check_dependencies.py --update`.
+
+The brownout detector is enabled. If a particular board reset-loops because of its power supply, fix the supply or, as a last resort, build with `-D POLKEY_DISABLE_BROWNOUT`.
 
 **Button variant behaviour:** a button press is *user presence only*. The firmware never sets the UV flag, does not advertise `uv`, `alwaysUv` or `bioEnroll` in `authenticatorGetInfo`, rejects `uv=true` requests with `CTAP2_ERR_UNSUPPORTED_OPTION`, treats credProtect level 2/3 credentials that need UV as unavailable, honours `up=false` (no press required, UP flag clear), and requires a fresh press for every assertion. Fingerprint enrollment commands are not available.
 **FIDO-only variant:** the `SAVE/GET/SHOW/UPDATE/DELETE/LIST_PASS` and `*_TOTP` commands are not compiled in. `help` reports the active `features`.
@@ -187,8 +206,9 @@ What the firmware does by itself:
 
 - **Passkey key:** passkeys are AES-GCM encrypted with a key that is no longer derived from the MAC address. A random per-device secret stored in NVS is used (an HMAC key already present in eFuse would be used instead, the firmware never writes eFuses). Existing devices are migrated automatically at boot (`fido_ks` in NVS records the active key source, migration is idempotent and restart-safe).
 - **PIN:** stored as `P2$<salt>$PBKDF2-HMAC-SHA256(SHA256(pin)[:16], salt)` with a random per-device salt. The 16-byte prehash is what CTAP `clientPin` sends, so FIDO and serial PIN checks share one record. Old unsalted hashes are upgraded on the next successful PIN check.
-- **Vault key:** `PBKDF2-HMAC-SHA256(SHA256(pin)[:16], vault salt)` with a random per-device salt stored in NVS. Changing the PIN, through `UPDATE_PIN` or CTAP `changePIN`, re-encrypts the vault under a fresh salt. The new vault files and PIN record are committed together through temp files and a single NVS write, and the change is finished or discarded at boot after a power loss. A vault stored in an older format is converted at the first unlock over serial; until then CTAP `changePIN` is refused so that no data is lost. Older firmware cannot read a converted vault.
-- Release builds print no FIDO debug logs and have no core dump partition (`partitions_polkey.csv`), so a crash does not leave secrets in flash. Build with `-D FIDO_DEBUG_CDC` to get logs on the USB serial port.
+- **Vault key:** `PBKDF2-HMAC-SHA256(SHA256(pin)[:16], vault salt)` with a random per-device salt stored in NVS. Changing the PIN, through `UPDATE_PIN` or CTAP `changePIN`, re-encrypts the vault under a fresh salt. The new vault files and PIN record are committed together through temp files and a single NVS write, and the change is finished or discarded at boot after a power loss. A vault stored in an older format is converted at the first unlock over serial; until then CTAP `changePIN` is refused so that no data is lost. Older firmware cannot read converted data.
+- **Binding and integrity:** every encrypted record is authenticated together with its site, login or credential identifier. NVS holds a hash of each protected file; a mismatch locks the device down to a reset. Restoring a complete flash image, NVS included, is not detected, and site names and logins are stored unencrypted.
+- Release builds print no FIDO debug logs and have no core dump partition (`partitions_polkey.csv`), so a crash does not leave secrets in flash. Use the `esp32s3-debug` environment to get logs on the USB serial port.
 - `SECURITY_STATUS` reports `flash_encryption`, `secure_boot`, `efuse_hmac_key` and the active passkey key source.
 
 Flash encryption and Secure Boot are not enabled. Both work by programming eFuses, which this project does not do, and the Arduino core bootloader is built without them. Until they are enabled, anyone with a flash dump can read the NVS secret that protects the passkey key, so the at-rest protection is weaker than with hardware-backed keys. Enabling them is planned as the very last step, once no further functionality is going to be added, to keep the firmware easy to test until then.
@@ -226,7 +246,7 @@ pip install pyserial cryptography
 python provision_device.py --key attestation_test/attest_key.pem --cert attestation_test/attest_cert.der --port COM19
 ```
 
-**`ALLOW_ATTESTATION_PROVISIONING_CMD` must never be defined in a release build.** With it enabled, anyone who obtains the device PIN can rewrite the attestation identity at runtime over USB, which defeats the purpose of provisioning once at manufacture time. Keep it strictly to a separate PlatformIO environment used only for your own bench hardware.
+**`ALLOW_ATTESTATION_PROVISIONING_CMD` must never be defined in a release build**, and the build refuses it there. With it enabled, anyone who obtains the device PIN can rewrite the attestation identity at runtime over USB, which defeats the purpose of provisioning once at manufacture time. Keep it strictly to a separate PlatformIO environment used only for your own bench hardware.
 
 ### Production batch identity
 
@@ -243,17 +263,17 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 * [x] **PBKDF2 Integration:** Added Password-Based Key Derivation Function 2 for master PIN handling and storage key derivation.
 * [x] **AES-GCM Encryption:** Integrated hardware AES Accelerator for authenticated file encryption (GCM mode).
 * [x] **True Random Number Generator (TRNG):** Hardware RNG with the SAR ADC entropy source enabled at boot (no radio is used).
-* [x] **Side-Channel Protection (partial):** Constant-time comparison is used for stored PIN records, credential MACs and the PIN/UV token checks. Not every comparison in the firmware is constant-time (for example, the CTAP `setPIN` and `changePIN` authentication checks use `memcmp`).
+* [x] **Side-Channel Protection (partial):** Constant-time comparison is used for stored PIN records, credential MACs, `pinUvAuthParam` and PIN/UV token checks. No side-channel analysis of the hardware has been done.
 * [x] **Memory Sanitization (partial):** Many code paths wipe keys and passwords after use; copies held in Arduino `String` objects and some buffers can remain in RAM.
 * [x] **Core Architecture:** Established the core system design.
-* [x] **Serial Link Encryption:** The serial protocol can be encrypted (ECDH P-256 + AES-256-GCM) against passive sniffing. The key exchange is not authenticated, so it does not protect against an active man-in-the-middle, malware on the host, keyloggers or spoofed prompts.
+* [x] **Serial Link Encryption:** The serial protocol runs only inside an encrypted tunnel (ECDH P-256 signed by the device identity key, AES-256-GCM). The first pairing relies on comparing the code on the OLED (variants without a display have to trust it), and the tunnel does not protect against keyloggers, spoofed prompts or malware that already knows the PIN.
 
 ### Hardware & Peripherals
 * [x] **Command Prompt Optimization:** Refined command input parsing routines for credential extraction to accelerate operations.
 * [x] **Modular Architecture:** Refactored the monolithic codebase into separate, maintainable source files.
 * [x] **OLED Notification Interface:** Integrated a dedicated OLED screen and hardware button for asynchronous confirmation workflows (e.g., verifying password transmission).
 * [x] **Biometric Authentication:** Restored fingerprint scanner integration.
-* [x] **Emergency Wipe Mechanism:** Implemented secure credential wiping after 10 consecutive failed PIN attempts, including full list deletion.
+* [x] **Emergency Wipe Mechanism:** Implemented secure credential wiping after 10 consecutive failed PIN attempts, including full list deletion, preceded by delays, touch confirmation and an on-screen warning.
 * [x] **Peripheral Fallbacks:** Included support for alternative physical input (button fallback) and display options (OLED vs. LCD).
 
 ### USB & FIDO2 / U2F Integration

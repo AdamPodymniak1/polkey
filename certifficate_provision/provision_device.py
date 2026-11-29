@@ -8,6 +8,8 @@ import time
 import serial
 from cryptography.hazmat.primitives import serialization
 
+from polkey_tunnel import Tunnel
+
 
 def load_raw_private_key(key_path: str) -> bytes:
     with open(key_path, "rb") as f:
@@ -16,24 +18,25 @@ def load_raw_private_key(key_path: str) -> bytes:
     return numbers.private_value.to_bytes(32, "big")  # P-256 scalar, 32 bytes big-endian
 
 
-def send_json(ser: serial.Serial, obj: dict) -> dict:
-    line = json.dumps(obj) + "\n"
-    ser.reset_input_buffer()
-    ser.write(line.encode("ascii"))
-    ser.flush()
-    raw = ser.readline().decode("ascii", errors="replace").strip()
-    if not raw:
-        raise RuntimeError(f"No response to {obj.get('cmd')} (timed out)")
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        raise RuntimeError(f"Non-JSON response to {obj.get('cmd')!r}: {raw!r}")
+FINAL_EVENTS = {"PIN_CREATED", "PIN_OK", "ATTESTATION_PROVISIONED"}
 
 
-def ensure_authenticated(ser: serial.Serial, pin: str) -> None:
-    send_json(ser, {"cmd": "CREATE_PIN", "pin": pin})
+def send_json(tunnel: Tunnel, obj: dict, timeout: float = 60) -> dict:
+    tunnel.send(obj)
+    end = time.time() + timeout
+    while time.time() < end:
+        message = tunnel.decode(tunnel.ser.readline().decode("ascii", errors="replace").strip())
+        if message is None:
+            continue
+        if message.get("type") == "error" or message.get("event") in FINAL_EVENTS:
+            return message
+    raise RuntimeError(f"No response to {obj.get('cmd')} (timed out)")
 
-    resp = send_json(ser, {"cmd": "VERIFY_PIN", "pin": pin})
+
+def ensure_authenticated(tunnel: Tunnel, pin: str) -> None:
+    send_json(tunnel, {"cmd": "CREATE_PIN", "pin": pin})
+
+    resp = send_json(tunnel, {"cmd": "VERIFY_PIN", "pin": pin})
     if resp.get("type") == "error" or resp.get("event") != "PIN_OK":
         raise RuntimeError(
             f"Could not authenticate with pin {pin!r}: {resp}. "
@@ -64,13 +67,17 @@ def main() -> int:
         return 1
 
     try:
-        with serial.Serial(args.port, args.baud, timeout=5) as ser:
+        with serial.Serial(args.port, args.baud, timeout=1) as ser:
             time.sleep(2)
             ser.reset_input_buffer()
 
-            ensure_authenticated(ser, args.pin)
+            tunnel = Tunnel(ser)
+            tunnel.handshake()
+            print(f"Device pairing code: {tunnel.pairing_code}")
 
-            resp = send_json(ser, {
+            ensure_authenticated(tunnel, args.pin)
+
+            resp = send_json(tunnel, {
                 "cmd": "PROVISION_ATTESTATION",
                 "privkey": priv_bytes.hex(),
                 "cert": cert_der.hex(),

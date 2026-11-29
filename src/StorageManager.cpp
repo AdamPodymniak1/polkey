@@ -78,6 +78,120 @@ static void appendPasskeyFrame(std::vector<uint8_t> &out, uint8_t status, int32_
     }
 }
 
+struct ProtectedFile {
+    const char *path;
+    const char *sealKey;
+};
+
+static const ProtectedFile PROTECTED_FILES[] = {
+    {"/passwords.json", "s_pw"},
+    {"/totp.json", "s_totp"},
+    {"/passkeys.bin", "s_pk"},
+    {"/pin.txt", "s_pin"},
+    {"/largeblob.bin", "s_blob"},
+    {"/fido_min_pin.txt", "s_min"},
+    {"/fido_force_pin.txt", "s_force"},
+    {"/sign_counts.bin", "s_count"}
+};
+
+static bool storageTampered = false;
+
+static const char *sealKeyFor(const char *path) {
+    for (const ProtectedFile &f : PROTECTED_FILES) {
+        if (strcmp(f.path, path) == 0) return f.sealKey;
+    }
+    return nullptr;
+}
+
+static bool fileDigestLocked(const char *path, uint8_t out[32]) {
+    memset(out, 0, 32);
+    if (!SPIFFS.exists(path)) return true;
+    File file = SPIFFS.open(path, "r");
+    if (!file) return false;
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0);
+    mbedtls_md_starts(&ctx);
+    mbedtls_md_update(&ctx, (const unsigned char *)path, strlen(path));
+    uint8_t chunk[256];
+    while (file.available()) {
+        size_t got = file.read(chunk, sizeof(chunk));
+        if (got == 0) break;
+        mbedtls_md_update(&ctx, chunk, got);
+    }
+    mbedtls_md_finish(&ctx, out);
+    mbedtls_md_free(&ctx);
+    file.close();
+    return true;
+}
+
+static bool readSeal(const char *sealKey, uint8_t blob[33]) {
+    nvs_handle_t h;
+    if (nvs_open("storage", NVS_READONLY, &h) != ESP_OK) return false;
+    size_t len = 33;
+    bool ok = nvs_get_blob(h, sealKey, blob, &len) == ESP_OK && len == 33;
+    nvs_close(h);
+    return ok;
+}
+
+static void writeSeal(const char *sealKey, const uint8_t blob[33]) {
+    nvs_handle_t h;
+    if (nvs_open("storage", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_blob(h, sealKey, blob, 33);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void markWritingLocked(const char *path) {
+    const char *key = sealKeyFor(path);
+    if (!key) return;
+    uint8_t blob[33] = {1};
+    writeSeal(key, blob);
+}
+
+static void sealLocked(const char *path) {
+    const char *key = sealKeyFor(path);
+    if (!key) return;
+    uint8_t blob[33] = {0};
+    if (!fileDigestLocked(path, blob + 1)) return;
+    writeSeal(key, blob);
+}
+
+static void sealAllLocked() {
+    for (const ProtectedFile &f : PROTECTED_FILES) sealLocked(f.path);
+}
+
+static bool writeInProgress(const char *path) {
+    const char *key = sealKeyFor(path);
+    uint8_t blob[33];
+    return key && readSeal(key, blob) && blob[0] == 1;
+}
+
+static bool sealMatchesLocked(const char *path) {
+    uint8_t blob[33];
+    if (!readSeal(sealKeyFor(path), blob)) return !SPIFFS.exists(path);
+    if (blob[0] == 1) {
+        sealLocked(path);
+        return true;
+    }
+    uint8_t digest[32];
+    if (!fileDigestLocked(path, digest)) return false;
+    return memcmp(digest, blob + 1, 32) == 0;
+}
+
+class ProtectedWrite {
+public:
+    explicit ProtectedWrite(const char *target) : path(target) { markWritingLocked(path); }
+    ~ProtectedWrite() { sealLocked(path); }
+
+private:
+    const char *path;
+};
+
+bool isStorageTampered() {
+    return storageTampered;
+}
+
 static bool replacePasskeyFile(const std::vector<uint8_t> &content) {
     File tmp = SPIFFS.open("/passkeys.tmp", "w");
     if (!tmp) return false;
@@ -87,6 +201,7 @@ static bool replacePasskeyFile(const std::vector<uint8_t> &content) {
         SPIFFS.remove("/passkeys.tmp");
         return false;
     }
+    ProtectedWrite guard("/passkeys.bin");
     SPIFFS.remove("/passkeys.bin");
     SPIFFS.rename("/passkeys.tmp", "/passkeys.bin");
     return true;
@@ -207,6 +322,21 @@ static bool rpFieldMatchesRpId(const String &storedRpField, const String &plainR
     return storedRpField == hashSHA256(plainRpId);
 }
 
+static String passkeyAad(const String &cid, const String &rp, int32_t algId) {
+    return String("pk:") + cid + ":" + String((unsigned)rp.length()) + ":" + rp + ":" + String((int)algId);
+}
+
+static String passwordAad(const String &site, const String &login) {
+    return String("pw:") + String((unsigned)site.length()) + ":" + site + login;
+}
+
+static String totpAad(const String &name) {
+    return String("totp:") + name;
+}
+
+static const uint8_t VAULT_FORMAT_PLAIN = 1;
+static const uint8_t VAULT_FORMAT_BOUND = 2;
+
 static const int KDF_ITERATIONS = 10000;
 static const char *VAULT_LEGACY_SALT = "VAULT_STORAGE_SALT";
 
@@ -239,18 +369,38 @@ static bool nvsSetU8(const char *key, uint8_t value) {
     return ok;
 }
 
-static bool loadVaultV2(uint8_t salt[16], uint8_t &pending) {
-    uint8_t blob[17];
-    if (!nvsLoadBlob("vault_v2", blob, sizeof(blob))) return false;
+static bool loadVaultV2(uint8_t salt[16], uint8_t &pending, uint8_t *format = nullptr) {
+    uint8_t blob[18] = {0};
+    nvs_handle_t h;
+    if (nvs_open("storage", NVS_READONLY, &h) != ESP_OK) return false;
+    size_t len = sizeof(blob);
+    bool ok = nvs_get_blob(h, "vault_v2", blob, &len) == ESP_OK && (len == 17 || len == 18);
+    nvs_close(h);
+    if (!ok) return false;
     if (salt) memcpy(salt, blob, 16);
     pending = blob[16];
+    if (format) *format = (len == 18) ? blob[17] : VAULT_FORMAT_PLAIN;
     return true;
 }
 
-static bool storeVaultV2(const uint8_t salt[16], uint8_t pending) {
-    uint8_t blob[17];
+static bool vaultUsesBinding() {
+    uint8_t pending = 0, format = VAULT_FORMAT_PLAIN;
+    return loadVaultV2(nullptr, pending, &format) && format == VAULT_FORMAT_BOUND;
+}
+
+static String vaultPasswordAad(const String &site, const String &login) {
+    return vaultUsesBinding() ? passwordAad(site, login) : String("");
+}
+
+static String vaultTotpAad(const String &name) {
+    return vaultUsesBinding() ? totpAad(name) : String("");
+}
+
+static bool storeVaultV2(const uint8_t salt[16], uint8_t pending, uint8_t format) {
+    uint8_t blob[18];
     memcpy(blob, salt, 16);
     blob[16] = pending;
+    blob[17] = format;
     nvs_handle_t h;
     if (nvs_open("storage", NVS_READWRITE, &h) != ESP_OK) return false;
     bool ok = nvs_set_blob(h, "vault_v2", blob, sizeof(blob)) == ESP_OK && nvs_commit(h) == ESP_OK;
@@ -312,7 +462,7 @@ void deriveStorageKey(const String &pin) {
     isStorageKeyLoaded = true;
 }
 
-static bool rekeyJsonFile(const char *path, const char *tmpPath, const byte *oldKey, const byte *newKey, int depth) {
+static bool rekeyJsonFile(const char *path, const char *tmpPath, const byte *oldKey, const byte *newKey, int depth, bool oldBound) {
     if (!SPIFFS.exists(path)) return true;
     File in = SPIFFS.open(path, "r");
     if (!in) return false;
@@ -322,11 +472,11 @@ static bool rekeyJsonFile(const char *path, const char *tmpPath, const byte *old
     if (err != DeserializationError::Ok) return false;
 
     bool ok = true;
-    auto rekeyValue = [&](JsonVariant v) {
+    auto rekeyValue = [&](JsonVariant v, const String &aad) {
         String enc = v.as<String>();
-        String plain = decryptStoragePayload(enc, oldKey);
+        String plain = decryptStoragePayload(enc, oldKey, oldBound ? aad : String(""));
         if (plain.length() == 0) { ok = false; return; }
-        String fresh = encryptStoragePayload(plain, newKey);
+        String fresh = encryptStoragePayload(plain, newKey, aad);
         secureWipe(plain);
         if (fresh.length() == 0) { ok = false; return; }
         v.set(fresh);
@@ -334,11 +484,11 @@ static bool rekeyJsonFile(const char *path, const char *tmpPath, const byte *old
     for (JsonPair outer : doc.as<JsonObject>()) {
         if (depth == 2) {
             for (JsonPair inner : outer.value().as<JsonObject>()) {
-                rekeyValue(inner.value());
+                rekeyValue(inner.value(), passwordAad(String(outer.key().c_str()), String(inner.key().c_str())));
                 if (!ok) return false;
             }
         } else {
-            rekeyValue(outer.value());
+            rekeyValue(outer.value(), totpAad(String(outer.key().c_str())));
             if (!ok) return false;
         }
     }
@@ -357,6 +507,7 @@ static bool rekeyJsonFile(const char *path, const char *tmpPath, const byte *old
 
 static void replaceFileLocked(const char *tmpPath, const char *path) {
     if (!SPIFFS.exists(tmpPath)) return;
+    ProtectedWrite guard(path);
     SPIFFS.remove(path);
     SPIFFS.rename(tmpPath, path);
 }
@@ -384,17 +535,18 @@ static bool writePinTmpLocked(const String &record) {
 static bool rekeyVault(const byte *oldKey, const byte *newKey, const uint8_t newSalt[16], const String &pinRecord) {
     xSemaphoreTake(storageMutex, portMAX_DELAY);
     removeVaultTmpLocked();
-    bool ok = rekeyJsonFile("/passwords.json", "/passwords.tmp", oldKey, newKey, 2) &&
-              rekeyJsonFile("/totp.json", "/totp.tmp", oldKey, newKey, 1);
+    bool oldBound = vaultUsesBinding();
+    bool ok = rekeyJsonFile("/passwords.json", "/passwords.tmp", oldKey, newKey, 2, oldBound) &&
+              rekeyJsonFile("/totp.json", "/totp.tmp", oldKey, newKey, 1, oldBound);
     if (ok && pinRecord.length() > 0) ok = writePinTmpLocked(pinRecord);
-    if (ok) ok = storeVaultV2(newSalt, 1);
+    if (ok) ok = storeVaultV2(newSalt, 1, VAULT_FORMAT_BOUND);
     if (!ok) {
         removeVaultTmpLocked();
         xSemaphoreGive(storageMutex);
         return false;
     }
     finalizeVaultRekeyLocked();
-    storeVaultV2(newSalt, 0);
+    storeVaultV2(newSalt, 0, VAULT_FORMAT_BOUND);
     eraseLegacyVaultSalt();
     xSemaphoreGive(storageMutex);
     return true;
@@ -403,12 +555,13 @@ static bool rekeyVault(const byte *oldKey, const byte *newKey, const uint8_t new
 static void recoverVaultRekeyLocked() {
     uint8_t salt[16];
     uint8_t pending = 0;
-    bool haveV2 = loadVaultV2(salt, pending);
+    uint8_t format = VAULT_FORMAT_PLAIN;
+    bool haveV2 = loadVaultV2(salt, pending, &format);
     uint8_t legacyPending = 0;
     nvsGetU8("vault_mig", legacyPending);
     if (haveV2 && pending == 1) {
         finalizeVaultRekeyLocked();
-        storeVaultV2(salt, 0);
+        storeVaultV2(salt, 0, format);
         eraseLegacyVaultSalt();
     } else if (!haveV2 && legacyPending == 1) {
         finalizeVaultRekeyLocked();
@@ -421,8 +574,7 @@ static void recoverVaultRekeyLocked() {
 bool upgradeVaultKdf(const String &pin) {
     if (!isStorageKeyLoaded) return false;
     uint8_t salt[16];
-    uint8_t pending = 0;
-    if (loadVaultV2(salt, pending)) return true;
+    if (vaultUsesBinding()) return true;
     esp_fill_random(salt, 16);
     uint8_t pre[16];
     pinPrehash(pin, pre);
@@ -514,13 +666,15 @@ static void migratePasskeyKeyLocked() {
     int cur = currentFidoKeySource();
     uint8_t stored = 255;
     bool haveStored = nvsGetU8("fido_ks", stored);
-    bool hasFile = SPIFFS.exists("/passkeys.bin");
-    if (!hasFile) {
+    uint8_t bound = 0;
+    nvsGetU8("pk_aad", bound);
+    if (!SPIFFS.exists("/passkeys.bin")) {
         if (!haveStored || stored != cur) nvsSetU8("fido_ks", (uint8_t)cur);
+        if (bound != 1) nvsSetU8("pk_aad", 1);
         return;
     }
     int prev = haveStored ? (int)stored : FIDO_KEY_SRC_LEGACY_MAC;
-    if (prev == cur) return;
+    if (prev == cur && bound == 1) return;
 
     byte prevKey[32], curKey[32];
     if (!getFidoKeyForSource(prev, prevKey) || !getFidoKeyForSource(cur, curKey)) return;
@@ -535,18 +689,21 @@ static void migratePasskeyKeyLocked() {
         String pay;
         if (!readPayloadString(file, f.payLen, pay)) { ok = false; break; }
         if (f.status != 1) continue;
-        String plain = decryptStoragePayload(pay, curKey);
+        String aad = passkeyAad(f.cid, f.rp, f.algId);
+        String plain = decryptStoragePayload(pay, curKey, aad);
         if (plain.length() > 0) {
             secureWipe(plain);
             appendPasskeyFrame(out, 1, f.algId, f.cid, f.rp, pay);
             continue;
         }
-        plain = decryptStoragePayload(pay, prevKey);
+        plain = decryptStoragePayload(pay, prevKey, aad);
+        if (plain.length() == 0 && bound != 1) plain = decryptStoragePayload(pay, curKey);
+        if (plain.length() == 0 && bound != 1) plain = decryptStoragePayload(pay, prevKey);
         if (plain.length() == 0) {
             appendPasskeyFrame(out, 1, f.algId, f.cid, f.rp, pay);
             continue;
         }
-        String fresh = encryptStoragePayload(plain, curKey);
+        String fresh = encryptStoragePayload(plain, curKey, aad);
         secureWipe(plain);
         if (fresh.length() == 0 || fresh.length() > 0xFFFF) { ok = false; break; }
         appendPasskeyFrame(out, 1, f.algId, f.cid, f.rp, fresh);
@@ -554,18 +711,54 @@ static void migratePasskeyKeyLocked() {
     file.close();
     secureZero(prevKey, 32);
     secureZero(curKey, 32);
-    if (ok && replacePasskeyFile(out)) nvsSetU8("fido_ks", (uint8_t)cur);
+    if (ok && replacePasskeyFile(out)) {
+        nvsSetU8("fido_ks", (uint8_t)cur);
+        nvsSetU8("pk_aad", 1);
+    }
+}
+
+static void migrateCounterLocked(const char *path, const char *key) {
+    if (!SPIFFS.exists(path)) return;
+    File file = SPIFFS.open(path, "r");
+    if (!file) return;
+    long value = file.readString().toInt();
+    file.close();
+    uint8_t stored = 0;
+    nvsGetU8(key, stored);
+    if (value > stored) nvsSetU8(key, (uint8_t)(value > 255 ? 255 : value));
+    SPIFFS.remove(path);
+}
+
+static void verifyStorageSealsLocked() {
+    uint8_t initialised = 0;
+    nvsGetU8("seal_init", initialised);
+    storageTampered = false;
+    if (initialised != 1) {
+        sealAllLocked();
+        nvsSetU8("seal_init", 1);
+        return;
+    }
+    for (const ProtectedFile &f : PROTECTED_FILES) {
+        if (!sealMatchesLocked(f.path)) storageTampered = true;
+    }
 }
 
 bool initStorage() {
     xSemaphoreTake(storageMutex, portMAX_DELAY);
     bool res = SPIFFS.begin(true);
     if (res) {
-        if (!SPIFFS.exists("/passkeys.bin") && SPIFFS.exists("/passkeys.tmp")) {
+        uint8_t sealed = 0;
+        nvsGetU8("seal_init", sealed);
+        if (!SPIFFS.exists("/passkeys.bin") && SPIFFS.exists("/passkeys.tmp") &&
+            (sealed != 1 || writeInProgress("/passkeys.bin"))) {
+            ProtectedWrite guard("/passkeys.bin");
             SPIFFS.rename("/passkeys.tmp", "/passkeys.bin");
         }
         recoverVaultRekeyLocked();
-        migratePasskeyKeyLocked();
+        migrateCounterLocked("/failures.txt", "pin_fail");
+        migrateCounterLocked("/fido_uv_fail.txt", "uv_fail");
+        verifyStorageSealsLocked();
+        if (!storageTampered) migratePasskeyKeyLocked();
     }
     xSemaphoreGive(storageMutex);
     return res;
@@ -643,10 +836,13 @@ static String readPinFile() {
 static void upgradePinRecord(const uint8_t pre16[16]) {
     String rec = makePinRecord(pre16);
     xSemaphoreTake(storageMutex, portMAX_DELAY);
-    File file = SPIFFS.open("/pin.txt", "w");
-    if (file) {
-        file.print(rec);
-        file.close();
+    {
+        ProtectedWrite guard("/pin.txt");
+        File file = SPIFFS.open("/pin.txt", "w");
+        if (file) {
+            file.print(rec);
+            file.close();
+        }
     }
     xSemaphoreGive(storageMutex);
 }
@@ -667,50 +863,48 @@ bool createPin(const String &pin) {
     String hashedPin = makePinRecord(pre);
     secureZero(pre, 16);
     xSemaphoreTake(storageMutex, portMAX_DELAY);
-    File file = SPIFFS.open("/pin.txt", "w");
-    if (file) {
-        file.print(hashedPin);
-        file.close();
+    {
+        ProtectedWrite guard("/pin.txt");
+        File file = SPIFFS.open("/pin.txt", "w");
+        if (file) {
+            file.print(hashedPin);
+            file.close();
+        }
     }
     xSemaphoreGive(storageMutex);
     setForcePinChange(false);
     return true;
 }
 
-int getFailedPinAttempts() {
+static int readCounter(const char *key) {
+    uint8_t value = 0;
+    nvsGetU8(key, value);
+    return value;
+}
+
+static void bumpCounter(const char *key) {
     xSemaphoreTake(storageMutex, portMAX_DELAY);
-    if (!SPIFFS.exists("/failures.txt")) {
-        xSemaphoreGive(storageMutex);
-        return 0;
-    }
-    File file = SPIFFS.open("/failures.txt", "r");
-    if (!file) {
-        xSemaphoreGive(storageMutex);
-        return 0;
-    }
-    String val = file.readString();
-    file.close();
+    int value = readCounter(key);
+    if (value < 255) nvsSetU8(key, (uint8_t)(value + 1));
     xSemaphoreGive(storageMutex);
-    return val.toInt();
+}
+
+static void clearCounter(const char *key) {
+    xSemaphoreTake(storageMutex, portMAX_DELAY);
+    if (readCounter(key) != 0) nvsSetU8(key, 0);
+    xSemaphoreGive(storageMutex);
+}
+
+int getFailedPinAttempts() {
+    return readCounter("pin_fail");
 }
 
 void incrementFailedPinAttempts() {
-    int attempts = getFailedPinAttempts() + 1;
-    xSemaphoreTake(storageMutex, portMAX_DELAY);
-    File file = SPIFFS.open("/failures.txt", "w");
-    if (file) {
-        file.print(attempts);
-        file.close();
-    }
-    xSemaphoreGive(storageMutex);
+    bumpCounter("pin_fail");
 }
 
 void resetFailedPinAttempts() {
-    xSemaphoreTake(storageMutex, portMAX_DELAY);
-    if (SPIFFS.exists("/failures.txt")) {
-        SPIFFS.remove("/failures.txt");
-    }
-    xSemaphoreGive(storageMutex);
+    clearCounter("pin_fail");
 }
 
 static void eraseDevicePasskeySecret() {
@@ -718,6 +912,7 @@ static void eraseDevicePasskeySecret() {
     if (nvs_open("storage", NVS_READWRITE, &h) != ESP_OK) return;
     nvs_erase_key(h, "fido_dk");
     nvs_erase_key(h, "fido_ks");
+    nvs_erase_key(h, "id_key");
     nvs_commit(h);
     nvs_close(h);
 }
@@ -725,6 +920,14 @@ static void eraseDevicePasskeySecret() {
 static void rotateDeviceSecrets() {
     rotateStatelessMasterSecret();
     eraseDevicePasskeySecret();
+}
+
+static void resetProtectionStateLocked() {
+    nvsSetU8("pin_fail", 0);
+    nvsSetU8("uv_fail", 0);
+    nvsSetU8("seal_init", 1);
+    sealAllLocked();
+    storageTampered = false;
 }
 
 void factoryResetSystem() {
@@ -745,7 +948,9 @@ void factoryResetSystem() {
     SPIFFS.remove("/fido_force_pin.txt");
     SPIFFS.remove("/fido_min_pin.txt");
     SPIFFS.remove("/bio_templates.json");
+    SPIFFS.remove("/sign_counts.bin");
     rotateDeviceSecrets();
+    resetProtectionStateLocked();
     xSemaphoreGive(storageMutex);
 
     clearVaultSalt();
@@ -785,21 +990,25 @@ bool getLargeBlobArray(uint8_t** outData, size_t &outLen) {
 
 bool setLargeBlobArray(const uint8_t* data, size_t len) {
     xSemaphoreTake(storageMutex, portMAX_DELAY);
-    File file = SPIFFS.open("/largeblob.bin", "w");
-    if (!file) {
-        xSemaphoreGive(storageMutex);
-        return false;
+    bool ok = false;
+    {
+        ProtectedWrite guard("/largeblob.bin");
+        File file = SPIFFS.open("/largeblob.bin", "w");
+        if (file) {
+            size_t written = (len > 0) ? file.write(data, len) : 0;
+            file.close();
+            ok = written == len;
+        }
     }
-    size_t written = (len > 0) ? file.write(data, len) : 0;
-    file.close();
     xSemaphoreGive(storageMutex);
-    return written == len;
+    return ok;
 }
 
 bool verifyPin(const String &pin) {
     String storedHash = readPinFile();
     if (storedHash.length() == 0) return false;
 
+    incrementFailedPinAttempts();
     uint8_t pre[16];
     pinPrehash(pin, pre);
     String legacyFull = hashPin(pin);
@@ -812,7 +1021,6 @@ bool verifyPin(const String &pin) {
         resetFailedUvAttempts();
         return true;
     } else {
-        incrementFailedPinAttempts();
         int totalFailures = getFailedPinAttempts();
         if (totalFailures >= 10) {
             CommsManager::sendError("SECURITY", "MAX_ATTEMPTS_EXCEEDED", "Maximum PIN attempts reached. Device wiped.");
@@ -869,7 +1077,7 @@ bool savePassword(const String &website, const String &login, const String &pass
         return false;
     }
 
-    String encryptedValue = encryptStoragePayload(password, storageKey);
+    String encryptedValue = encryptStoragePayload(password, storageKey, vaultPasswordAad(website, login));
     if (encryptedValue == "") {
         xSemaphoreGive(storageMutex);
         CommsManager::sendError("PASS", "ENC_FAILED", "Failed to encrypt password payload.");
@@ -879,14 +1087,17 @@ bool savePassword(const String &website, const String &login, const String &pass
     JsonObject siteObj = doc[website].is<JsonObject>() ? doc[website].as<JsonObject>() : doc[website].to<JsonObject>();
     siteObj[login] = encryptedValue;
 
+    markWritingLocked("/passwords.json");
     File file = SPIFFS.open("/passwords.json", "w");
     if (!file) {
+        sealLocked("/passwords.json");
         xSemaphoreGive(storageMutex);
         CommsManager::sendError("PASS", "FILE_CREATE_FAILED", "Unable to open vault storage file.");
         return false;
     }
     serializeJson(doc, file);
     file.close();
+    sealLocked("/passwords.json");
     xSemaphoreGive(storageMutex);
     return true;
 }
@@ -906,7 +1117,7 @@ String getPasswordFromStorage(const String &website, const String &login) {
 
     if (!doc[website].is<JsonObject>() || !doc[website][login].is<JsonVariant>()) return "";
     String encryptedValue = doc[website][login].as<String>();
-    return decryptStoragePayload(encryptedValue, storageKey);
+    return decryptStoragePayload(encryptedValue, storageKey, vaultPasswordAad(website, login));
 }
 
 bool deletePassword(const String &website, const String &login) {
@@ -934,13 +1145,16 @@ bool deletePassword(const String &website, const String &login) {
         doc.remove(website);
     }
 
+    markWritingLocked("/passwords.json");
     file = SPIFFS.open("/passwords.json", "w");
     if (!file) {
+        sealLocked("/passwords.json");
         xSemaphoreGive(storageMutex);
         return false;
     }
     serializeJson(doc, file);
     file.close();
+    sealLocked("/passwords.json");
     xSemaphoreGive(storageMutex);
     return true;
 }
@@ -980,7 +1194,7 @@ void listPasswords() {
         for (JsonPair loginPair : lgs) {
             websites.push_back(website);
             logins.push_back(loginPair.key().c_str());
-            passwords.push_back(decryptStoragePayload(loginPair.value().as<String>(), storageKey));
+            passwords.push_back(decryptStoragePayload(loginPair.value().as<String>(), storageKey, vaultPasswordAad(website, String(loginPair.key().c_str()))));
         }
     }
 
@@ -1088,14 +1302,18 @@ void showStorageInfo() {
 
 void clearAllStoredPasswords() {
     xSemaphoreTake(storageMutex, portMAX_DELAY);
-    if (SPIFFS.exists("/passwords.json")) {
-        SPIFFS.remove("/passwords.json");
-    }
-    if (SPIFFS.exists("/passkeys.json")) {
-        SPIFFS.remove("/passkeys.json");
-    }
-    if (SPIFFS.exists("/passkeys.bin")) {
-        SPIFFS.remove("/passkeys.bin");
+    {
+        ProtectedWrite passwordsGuard("/passwords.json");
+        ProtectedWrite passkeysGuard("/passkeys.bin");
+        if (SPIFFS.exists("/passwords.json")) {
+            SPIFFS.remove("/passwords.json");
+        }
+        if (SPIFFS.exists("/passkeys.json")) {
+            SPIFFS.remove("/passkeys.json");
+        }
+        if (SPIFFS.exists("/passkeys.bin")) {
+            SPIFFS.remove("/passkeys.bin");
+        }
     }
     xSemaphoreGive(storageMutex);
     clearStorageKey();
@@ -1106,7 +1324,7 @@ bool savePasskeyRecord(const String &credentialIdHex, const String &rpId, const 
     byte fidoKey[32];
     getFidoHardwareKey(fidoKey);
     String rawPayload = buildPasskeyPayload(userIdHex, userName, privateKeyHex, credProtect, largeBlobKeyHex, credBlobHex);
-    String encryptedPayload = encryptStoragePayload(rawPayload, fidoKey);
+    String encryptedPayload = encryptStoragePayload(rawPayload, fidoKey, passkeyAad(credentialIdHex, rpId, (int32_t)algId));
     secureWipe(rawPayload);
 
     if (encryptedPayload == "") {
@@ -1125,14 +1343,17 @@ bool savePasskeyRecord(const String &credentialIdHex, const String &rpId, const 
     appendPasskeyFrame(record, 1, (int32_t)algId, credentialIdHex, rpId, encryptedPayload);
 
     xSemaphoreTake(storageMutex, portMAX_DELAY);
+    markWritingLocked("/passkeys.bin");
     File file = SPIFFS.open("/passkeys.bin", "a");
     if (!file) {
+        sealLocked("/passkeys.bin");
         xSemaphoreGive(storageMutex);
         CommsManager::sendError("FIDO2", "FILE_CREATE_FAILED", "Failed to open passkeys file.");
         return false;
     }
     size_t written = file.write(record.data(), record.size());
     file.close();
+    sealLocked("/passkeys.bin");
     xSemaphoreGive(storageMutex);
     if (written != record.size()) {
         CommsManager::sendError("FIDO2", "FILE_WRITE_FAILED", "Failed to write passkey record.");
@@ -1181,7 +1402,7 @@ bool getPasskeyRecord(const String &credentialIdHex, String &rpIdOut, String &us
 
     if (!found || encryptedPayload == "") return false;
 
-    String decryptedPayload = decryptStoragePayload(encryptedPayload, fidoKey);
+    String decryptedPayload = decryptStoragePayload(encryptedPayload, fidoKey, passkeyAad(credentialIdHex, rpIdOut, (int32_t)algId));
     if (decryptedPayload == "") return false;
 
     PasskeyPayload parsed;
@@ -1228,7 +1449,7 @@ String findCredentialIdByRpAndUser(const String &rpId, const String &userIdHex) 
         if (f.status == 1 && rpFieldMatchesRpId(f.rp, rpId)) {
             String encryptedPayload;
             if (readPayloadString(file, f.payLen, encryptedPayload)) {
-                String decryptedPayload = decryptStoragePayload(encryptedPayload, fidoKey);
+                String decryptedPayload = decryptStoragePayload(encryptedPayload, fidoKey, passkeyAad(f.cid, f.rp, f.algId));
                 PasskeyPayload rec;
                 if (decryptedPayload != "" && parsePasskeyPayload(decryptedPayload, rec)) {
                     if (userIdHex == "" || rec.userIdHex == userIdHex) {
@@ -1339,7 +1560,7 @@ bool saveTotpSecret(const String &name, const String &secret) {
         }
     }
 
-    String encryptedValue = encryptStoragePayload(secret, storageKey);
+    String encryptedValue = encryptStoragePayload(secret, storageKey, vaultTotpAad(name));
     if (encryptedValue == "") {
         xSemaphoreGive(storageMutex);
         CommsManager::sendError("TOTP", "ENC_FAILED", "Failed to encrypt secret.");
@@ -1347,8 +1568,10 @@ bool saveTotpSecret(const String &name, const String &secret) {
     }
 
     doc[name] = encryptedValue;
+    markWritingLocked("/totp.json");
     File file = SPIFFS.open("/totp.json", "w");
     if (!file) {
+        sealLocked("/totp.json");
         xSemaphoreGive(storageMutex);
         CommsManager::sendError("TOTP", "FILE_WRITE_FAILED", "Unable to save secret.");
         return false;
@@ -1356,6 +1579,7 @@ bool saveTotpSecret(const String &name, const String &secret) {
 
     serializeJson(doc, file);
     file.close();
+    sealLocked("/totp.json");
     xSemaphoreGive(storageMutex);
     CommsManager::sendEvent("TOTP", "SAVED");
     return true;
@@ -1379,7 +1603,7 @@ String getTotpSecret(const String &name) {
     if (!doc[name].is<JsonVariant>()) return "";
 
     String encryptedValue = doc[name].as<String>();
-    return decryptStoragePayload(encryptedValue, storageKey);
+    return decryptStoragePayload(encryptedValue, storageKey, vaultTotpAad(name));
 }
 
 void saveDefaultCryptoAlg(int algId) {
@@ -1428,7 +1652,7 @@ void handleTotpGetAll(uint32_t currentEpoch) {
             const char* accountName = pair.key().c_str();
             String encryptedValue = pair.value().as<String>();
 
-            String decryptedSecret = decryptStoragePayload(encryptedValue, storageKey);
+            String decryptedSecret = decryptStoragePayload(encryptedValue, storageKey, vaultTotpAad(String(pair.key().c_str())));
             if (decryptedSecret != "") {
                 String codeStr = generateTOTP(decryptedSecret, currentEpoch);
                 codesObj[accountName] = codeStr;
@@ -1463,14 +1687,17 @@ bool deleteTotpSecret(const String &name) {
 
     doc.remove(name);
 
+    markWritingLocked("/totp.json");
     file = SPIFFS.open("/totp.json", "w");
     if (!file) {
+        sealLocked("/totp.json");
         xSemaphoreGive(storageMutex);
         return false;
     }
 
     serializeJson(doc, file);
     file.close();
+    sealLocked("/totp.json");
     xSemaphoreGive(storageMutex);
 
     return true;
@@ -1490,7 +1717,7 @@ bool exportVaultPlaintext(JsonDocument &out) {
                     String website = sitePair.key().c_str();
                     JsonObject lgs = sitePair.value().as<JsonObject>();
                     for (JsonPair loginPair : lgs) {
-                        String plain = decryptStoragePayload(loginPair.value().as<String>(), storageKey);
+                        String plain = decryptStoragePayload(loginPair.value().as<String>(), storageKey, vaultPasswordAad(website, String(loginPair.key().c_str())));
                         if (plain.length() == 0) continue;
                         JsonObject item = passwordsArr.add<JsonObject>();
                         item["site"] = website;
@@ -1512,7 +1739,7 @@ bool exportVaultPlaintext(JsonDocument &out) {
             JsonDocument doc;
             if (deserializeJson(doc, file) == DeserializationError::Ok) {
                 for (JsonPair pair : doc.as<JsonObject>()) {
-                    String plain = decryptStoragePayload(pair.value().as<String>(), storageKey);
+                    String plain = decryptStoragePayload(pair.value().as<String>(), storageKey, vaultTotpAad(String(pair.key().c_str())));
                     if (plain.length() == 0) continue;
                     JsonObject item = totpArr.add<JsonObject>();
                     item["name"] = pair.key().c_str();
@@ -1716,7 +1943,9 @@ void resetFido2System() {
     SPIFFS.remove("/fido_min_pin.txt");
     SPIFFS.remove("/largeblob.bin");
     SPIFFS.remove("/bio_templates.json");
+    SPIFFS.remove("/sign_counts.bin");
     rotateDeviceSecrets();
+    resetProtectionStateLocked();
     xSemaphoreGive(storageMutex);
     
     clearStorageKey();
@@ -1824,9 +2053,11 @@ bool deletePasskeyRecord(const String &credentialIdHex) {
     return ok;
 }
 
-static void getStatelessMasterKeys(uint8_t* aesKey, uint8_t* hmacKey) {
+static bool getStatelessMasterSecret(uint8_t secretOut[32]);
+
+static bool getStatelessMasterKeys(uint8_t* aesKey, uint8_t* hmacKey) {
     uint8_t secret[32];
-    getStatelessMasterSecret(secret);
+    if (!getStatelessMasterSecret(secret)) return false;
 
     mbedtls_md_context_t ctx;
     mbedtls_md_init(&ctx);
@@ -1843,6 +2074,8 @@ static void getStatelessMasterKeys(uint8_t* aesKey, uint8_t* hmacKey) {
     mbedtls_md_finish(&ctx, hmacKey);
 
     mbedtls_md_free(&ctx);
+    secureZero(secret, 32);
+    return true;
 }
 
 static const size_t STATELESS_MAX_USER_ID = 64;
@@ -1869,32 +2102,34 @@ static void sha256Of(const uint8_t *data, size_t len, uint8_t out[32]) {
 
 bool wrapStatelessCredential(const String &rpId, const uint8_t *userId, size_t userIdLen,
                              const String &userName, const String &privateKeyHex, int algId,
-                             uint8_t *outCredId, size_t outCapacity, size_t &outCredIdLen) {
+                             uint8_t *outCredId, size_t outCapacity, size_t &outCredIdLen, int credProtect) {
     outCredIdLen = 0;
     if (!outCredId) return false;
     if (userIdLen > STATELESS_MAX_USER_ID || (userIdLen > 0 && !userId)) return false;
     if (privateKeyHex.length() == 0 || privateKeyHex.length() % 2 != 0 || privateKeyHex.length() / 2 > 0xFFFF) return false;
+    if (credProtect < 1 || credProtect > 3) return false;
 
     size_t privLen = privateKeyHex.length() / 2;
     size_t nameLen = utf8SafeLength(userName, STATELESS_MAX_NAME);
-    size_t plainLen = 4 + 4 + 32 + 1 + userIdLen + 1 + nameLen + 2 + privLen;
+    size_t plainLen = 4 + 4 + 32 + 1 + 1 + userIdLen + 1 + nameLen + 2 + privLen;
     size_t paddedLen = (plainLen + 15) & ~(size_t)15;
     if (16 + paddedLen + 32 > outCapacity) return false;
 
     uint8_t aesKey[32], hmacKey[32];
-    getStatelessMasterKeys(aesKey, hmacKey);
+    if (!getStatelessMasterKeys(aesKey, hmacKey)) return false;
 
     uint8_t* plaintext = (uint8_t*)calloc(1, paddedLen);
     if (!plaintext) { secureZero(aesKey, 32); secureZero(hmacKey, 32); return false; }
 
     size_t off = 0;
-    memcpy(&plaintext[off], "STA2", 4); off += 4;
+    memcpy(&plaintext[off], "STA3", 4); off += 4;
     int32_t netAlg = (int32_t)algId;
     plaintext[off++] = (netAlg >> 24) & 0xFF;
     plaintext[off++] = (netAlg >> 16) & 0xFF;
     plaintext[off++] = (netAlg >> 8) & 0xFF;
     plaintext[off++] = netAlg & 0xFF;
     sha256Of((const uint8_t*)rpId.c_str(), rpId.length(), &plaintext[off]); off += 32;
+    plaintext[off++] = (uint8_t)credProtect;
     plaintext[off++] = (uint8_t)userIdLen;
     if (userIdLen > 0) memcpy(&plaintext[off], userId, userIdLen);
     off += userIdLen;
@@ -1950,14 +2185,14 @@ bool wrapStatelessCredential(const String &rpId, const uint8_t *userId, size_t u
 
 bool unwrapStatelessCredentialByHash(const uint8_t *credId, size_t credIdLen, const uint8_t rpIdHash[32],
                                      String &outUserIdHex, String &outUserName,
-                                     String &outPrivateKeyHex, int &outAlgId) {
+                                     String &outPrivateKeyHex, int &outAlgId, int *outCredProtect) {
     if (!credId || !rpIdHash || credIdLen < 16 + 16 + 32) return false;
 
     size_t encryptedLen = credIdLen - 48;
     if (encryptedLen % 16 != 0) return false;
 
     uint8_t aesKey[32], hmacKey[32];
-    getStatelessMasterKeys(aesKey, hmacKey);
+    if (!getStatelessMasterKeys(aesKey, hmacKey)) return false;
 
     const uint8_t* iv = &credId[0];
     const uint8_t* encrypted = &credId[16];
@@ -1994,6 +2229,8 @@ bool unwrapStatelessCredentialByHash(const uint8_t *credId, size_t credIdLen, co
 
     bool isV1 = encryptedLen >= 4 && memcmp(plaintext, "STAT", 4) == 0;
     bool isV2 = encryptedLen >= 4 && memcmp(plaintext, "STA2", 4) == 0;
+    bool isV3 = encryptedLen >= 4 && memcmp(plaintext, "STA3", 4) == 0;
+    int level = 1;
 
     if (isV1 && encryptedLen >= STATELESS_V1_HEADER && constantTimeEqual(&plaintext[8], expectedRpHash, 32)) {
         uint16_t pLen = (plaintext[106] << 8) | plaintext[107];
@@ -2008,8 +2245,9 @@ bool unwrapStatelessCredentialByHash(const uint8_t *credId, size_t credIdLen, co
             outPrivateKeyHex = toHex(&plaintext[108], pLen);
             ok = true;
         }
-    } else if (isV2 && encryptedLen >= 4 + 4 + 32 + 1 && constantTimeEqual(&plaintext[8], expectedRpHash, 32)) {
+    } else if ((isV2 || isV3) && encryptedLen >= 4 + 4 + 32 + 2 && constantTimeEqual(&plaintext[8], expectedRpHash, 32)) {
         size_t off = 40;
+        if (isV3) level = plaintext[off++];
         size_t uLen = plaintext[off++];
         if (uLen <= STATELESS_MAX_USER_ID && off + uLen + 1 <= encryptedLen) {
             const uint8_t *uid = &plaintext[off];
@@ -2035,30 +2273,31 @@ bool unwrapStatelessCredentialByHash(const uint8_t *credId, size_t credIdLen, co
 
     secureZero(plaintext, encryptedLen);
     free(plaintext);
+    if (ok && outCredProtect) *outCredProtect = level;
     return ok;
 }
 
 bool unwrapStatelessCredential(const uint8_t *credId, size_t credIdLen, const String &rpId,
                                String &outUserIdHex, String &outUserName,
-                               String &outPrivateKeyHex, int &outAlgId) {
+                               String &outPrivateKeyHex, int &outAlgId, int *outCredProtect) {
     uint8_t rpIdHash[32];
     sha256Of((const uint8_t*)rpId.c_str(), rpId.length(), rpIdHash);
-    return unwrapStatelessCredentialByHash(credId, credIdLen, rpIdHash, outUserIdHex, outUserName, outPrivateKeyHex, outAlgId);
+    return unwrapStatelessCredentialByHash(credId, credIdLen, rpIdHash, outUserIdHex, outUserName, outPrivateKeyHex, outAlgId, outCredProtect);
 }
 
-static void getStatelessMasterSecret(uint8_t secretOut[32]) {
+static bool getStatelessMasterSecret(uint8_t secretOut[32]) {
+    memset(secretOut, 0, 32);
     nvs_handle_t h;
-    if (nvs_open("storage", NVS_READWRITE, &h) != ESP_OK) {
-        memset(secretOut, 0, 32);
-        return;
-    }
+    if (nvs_open("storage", NVS_READWRITE, &h) != ESP_OK) return false;
     size_t len = 32;
-    if (nvs_get_blob(h, "sl_secret", secretOut, &len) != ESP_OK || len != 32) {
+    bool ok = nvs_get_blob(h, "sl_secret", secretOut, &len) == ESP_OK && len == 32;
+    if (!ok) {
         esp_fill_random(secretOut, 32);
-        nvs_set_blob(h, "sl_secret", secretOut, 32);
-        nvs_commit(h);
+        ok = nvs_set_blob(h, "sl_secret", secretOut, 32) == ESP_OK && nvs_commit(h) == ESP_OK;
     }
     nvs_close(h);
+    if (!ok) memset(secretOut, 0, 32);
+    return ok;
 }
 
 void rotateStatelessMasterSecret() {
@@ -2132,39 +2371,15 @@ bool eraseAttestationProvisioning() {
 }
 
 int getFailedUvAttempts() {
-    xSemaphoreTake(storageMutex, portMAX_DELAY);
-    if (!SPIFFS.exists("/fido_uv_fail.txt")) {
-        xSemaphoreGive(storageMutex);
-        return 0;
-    }
-    File file = SPIFFS.open("/fido_uv_fail.txt", "r");
-    if (!file) {
-        xSemaphoreGive(storageMutex);
-        return 0;
-    }
-    String val = file.readString();
-    file.close();
-    xSemaphoreGive(storageMutex);
-    return val.toInt();
+    return readCounter("uv_fail");
 }
 
 void incrementFailedUvAttempts() {
-    int attempts = getFailedUvAttempts() + 1;
-    xSemaphoreTake(storageMutex, portMAX_DELAY);
-    File file = SPIFFS.open("/fido_uv_fail.txt", "w");
-    if (file) {
-        file.print(attempts);
-        file.close();
-    }
-    xSemaphoreGive(storageMutex);
+    bumpCounter("uv_fail");
 }
 
 void resetFailedUvAttempts() {
-    xSemaphoreTake(storageMutex, portMAX_DELAY);
-    if (SPIFFS.exists("/fido_uv_fail.txt")) {
-        SPIFFS.remove("/fido_uv_fail.txt");
-    }
-    xSemaphoreGive(storageMutex);
+    clearCounter("uv_fail");
 }
 
 bool getForcePinChange() {
@@ -2183,10 +2398,13 @@ bool getForcePinChange() {
 
 void setForcePinChange(bool force) {
     xSemaphoreTake(storageMutex, portMAX_DELAY);
-    File f = SPIFFS.open("/fido_force_pin.txt", "w");
-    if (f) {
-        f.print(force ? "1" : "0");
-        f.close();
+    {
+        ProtectedWrite guard("/fido_force_pin.txt");
+        File f = SPIFFS.open("/fido_force_pin.txt", "w");
+        if (f) {
+            f.print(force ? "1" : "0");
+            f.close();
+        }
     }
     xSemaphoreGive(storageMutex);
 }
@@ -2207,10 +2425,13 @@ uint8_t getMinPinLength() {
 
 void setMinPinLength(uint8_t length) {
     xSemaphoreTake(storageMutex, portMAX_DELAY);
-    File f = SPIFFS.open("/fido_min_pin.txt", "w");
-    if (f) {
-        f.print(length);
-        f.close();
+    {
+        ProtectedWrite guard("/fido_min_pin.txt");
+        File f = SPIFFS.open("/fido_min_pin.txt", "w");
+        if (f) {
+            f.print(length);
+            f.close();
+        }
     }
     xSemaphoreGive(storageMutex);
 }
@@ -2226,8 +2447,81 @@ void resetFailedFidoPinAttempts() {
 bool verifyFidoPinHashInternal(const uint8_t pinHash16[16]) {
     if (!isPinSet()) return false;
     String stored = readPinFile();
+    incrementFailedPinAttempts();
     PinMatch m = matchPinRecord(stored, pinHash16, nullptr);
     if (m == PIN_OK_LEGACY) upgradePinRecord(pinHash16);
-    if (m != PIN_NO) resetFailedUvAttempts();
+    if (m != PIN_NO) {
+        resetFailedPinAttempts();
+        resetFailedUvAttempts();
+    }
     return m != PIN_NO;
+}
+
+static const size_t SIGN_COUNT_ENTRY = 12;
+static const size_t MAX_SIGN_COUNT_ENTRIES = 512;
+
+static void credentialCounterTag(const String &credentialIdHex, uint8_t tag[8]) {
+    uint8_t digest[32];
+    sha256Of((const uint8_t *)credentialIdHex.c_str(), credentialIdHex.length(), digest);
+    memcpy(tag, digest, 8);
+}
+
+static std::vector<uint8_t> readSignCountsLocked() {
+    std::vector<uint8_t> entries;
+    File file = SPIFFS.open("/sign_counts.bin", "r");
+    if (!file) return entries;
+    size_t size = file.size();
+    size -= size % SIGN_COUNT_ENTRY;
+    if (size > MAX_SIGN_COUNT_ENTRIES * SIGN_COUNT_ENTRY) size = MAX_SIGN_COUNT_ENTRIES * SIGN_COUNT_ENTRY;
+    entries.resize(size);
+    if (size > 0 && file.read(entries.data(), size) != size) entries.clear();
+    file.close();
+    return entries;
+}
+
+static bool storeSignCount(const String &credentialIdHex, bool restart, uint32_t highWater, uint32_t &countOut) {
+    uint8_t tag[8];
+    credentialCounterTag(credentialIdHex, tag);
+    xSemaphoreTake(storageMutex, portMAX_DELAY);
+    std::vector<uint8_t> entries = readSignCountsLocked();
+    uint32_t count = restart ? 0 : highWater + 1;
+    for (size_t at = 0; at + SIGN_COUNT_ENTRY <= entries.size(); at += SIGN_COUNT_ENTRY) {
+        if (memcmp(&entries[at], tag, 8) != 0) continue;
+        if (!restart) {
+            uint32_t previous = 0;
+            memcpy(&previous, &entries[at + 8], 4);
+            count = previous + 1;
+        }
+        entries.erase(entries.begin() + at, entries.begin() + at + SIGN_COUNT_ENTRY);
+        break;
+    }
+    if (entries.size() >= MAX_SIGN_COUNT_ENTRIES * SIGN_COUNT_ENTRY) {
+        entries.erase(entries.begin(), entries.begin() + SIGN_COUNT_ENTRY);
+    }
+    entries.insert(entries.end(), tag, tag + 8);
+    const uint8_t *raw = (const uint8_t *)&count;
+    entries.insert(entries.end(), raw, raw + 4);
+    bool ok = false;
+    {
+        ProtectedWrite guard("/sign_counts.bin");
+        File file = SPIFFS.open("/sign_counts.bin", "w");
+        if (file) {
+            ok = file.write(entries.data(), entries.size()) == entries.size();
+            file.close();
+        }
+    }
+    xSemaphoreGive(storageMutex);
+    countOut = count;
+    return ok;
+}
+
+void startCredentialSignCount(const String &credentialIdHex) {
+    uint32_t unused = 0;
+    storeSignCount(credentialIdHex, true, 0, unused);
+}
+
+uint32_t nextCredentialSignCount(const String &credentialIdHex, uint32_t highWater) {
+    uint32_t count = 0;
+    storeSignCount(credentialIdHex, false, highWater, count);
+    return count;
 }

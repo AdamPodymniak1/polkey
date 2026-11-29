@@ -123,7 +123,10 @@ static void test_passkey_legacy_payloads_still_readable() {
         host_fs().clear();
         std::string cid = "legacy" + std::to_string(i++);
         Bytes f = frame(1, -7, cid, "old.example", encPayload(c.payload));
+        host_nvs().clear();
         fsFile("/passkeys.bin") = f;
+        EXPECT(initStorage());
+        EXPECT(!isStorageTampered());
         Pk r = getPk(cid.c_str());
         EXPECT(r.ok);
         EXPECT(r.uid == c.uid && r.name == c.name && r.priv == c.priv);
@@ -132,9 +135,13 @@ static void test_passkey_legacy_payloads_still_readable() {
         if (std::string(c.uid).size()) EXPECT(findCredentialIdByRpAndUser("old.example", c.uid) == cid.c_str());
     }
     host_fs().clear();
+    host_nvs().clear();
     fsFile("/passkeys.bin") = frame(1, -7, "nonl", "old.example", encPayload("justonefield"));
+    EXPECT(initStorage());
     EXPECT(!getPk("nonl").ok);
+    host_nvs().clear();
     fsFile("/passkeys.bin") = frame(1, -7, "twof", "old.example", encPayload("a\nb"));
+    EXPECT(initStorage());
     EXPECT(!getPk("twof").ok);
 }
 
@@ -160,7 +167,8 @@ static void test_passkey_record_layout() {
     EXPECT(readField(cid) && readField(rp) && readField(pay));
     EXPECT(cid == "deadbeef" && rp == "layout.example");
     EXPECT(o == f.size());
-    String plain = decryptStoragePayload(String(pay.c_str()), fidoKey());
+    EXPECT(decryptStoragePayload(String(pay.c_str()), fidoKey()).length() == 0);
+    String plain = decryptStoragePayload(String(pay.c_str()), fidoKey(), "pk:deadbeef:14:layout.example:-49");
     EXPECT(plain.length() > 0);
     EXPECT(plain.indexOf("ff00") >= 0);
     EXPECT(plain.indexOf(String(priv.c_str())) >= 0);
@@ -583,16 +591,17 @@ static void test_stateless_layout_is_pinned() {
 #ifdef LEGACY_STORAGE
     EXPECT(memcmp(plain.data(), "STAT", 4) == 0);
 #else
-    EXPECT(memcmp(plain.data(), "STA2", 4) == 0);
+    EXPECT(memcmp(plain.data(), "STA3", 4) == 0);
     EXPECT(plain[4] == 0xFF && plain[5] == 0xFF && plain[6] == 0xFF && plain[7] == 0xF8);
     Bytes h = rpHash("layout.example");
     EXPECT(memcmp(&plain[8], h.data(), 32) == 0);
-    EXPECT(plain[40] == 20);
-    EXPECT(memcmp(&plain[41], uid.data(), 20) == 0);
-    EXPECT(plain[61] == 4 && memcmp(&plain[62], "dave", 4) == 0);
-    EXPECT(plain[66] == 0 && plain[67] == 32);
-    EXPECT(hexOf(Bytes(plain.begin() + 68, plain.begin() + 100)) == priv);
-    for (size_t i = 100; i < plain.size(); i++) EXPECT(plain[i] == 0);
+    EXPECT(plain[40] == 1);
+    EXPECT(plain[41] == 20);
+    EXPECT(memcmp(&plain[42], uid.data(), 20) == 0);
+    EXPECT(plain[62] == 4 && memcmp(&plain[63], "dave", 4) == 0);
+    EXPECT(plain[67] == 0 && plain[68] == 32);
+    EXPECT(hexOf(Bytes(plain.begin() + 69, plain.begin() + 101)) == priv);
+    for (size_t i = 101; i < plain.size(); i++) EXPECT(plain[i] == 0);
     EXPECT(len == 16 + plain.size() + 32);
 #endif
 }
@@ -661,7 +670,7 @@ static void test_pin_and_failure_counter_records() {
     EXPECT(verifyPin("1234"));
     EXPECT(!fsHas("/failures.txt"));
     EXPECT(!verifyPin("0000"));
-    EXPECT(std::string(fsFile("/failures.txt").begin(), fsFile("/failures.txt").end()) == "1");
+    EXPECT(host_nvs()["pin_fail"][0] == 1 && !fsHas("/failures.txt"));
     EXPECT(getFailedPinAttempts() == 1);
     EXPECT(verifyPin("1234"));
     EXPECT(getFailedPinAttempts() == 0);
@@ -773,7 +782,7 @@ static void test_vault_salt_upgrade_rekeys_legacy_vault() {
     EXPECT(!nvsHas("vault_v2"));
     std::string before = fileText("/passwords.json");
     EXPECT(upgradeVaultKdf("1234"));
-    EXPECT(nvsHas("vault_v2") && host_nvs()["vault_v2"].size() == 17);
+    EXPECT(nvsHas("vault_v2") && host_nvs()["vault_v2"].size() == 18);
     EXPECT(fileText("/passwords.json") != before);
     EXPECT(vaultReadable());
     EXPECT(!fsHas("/passwords.tmp") && !fsHas("/totp.tmp"));
@@ -1092,7 +1101,9 @@ static void test_passkey_migration_edge_cases() {
     std::string bin = fileText("/passkeys.bin");
     fsFile("/passkeys.tmp").assign(bin.begin(), bin.end());
     host_fs().erase("/passkeys.bin");
+    host_nvs()["s_pk"][0] = 1;
     EXPECT(initStorage());
+    EXPECT(!isStorageTampered());
     EXPECT(fsHas("/passkeys.bin") && !fsHas("/passkeys.tmp"));
     EXPECT(getPk("aa11").ok);
 
@@ -1243,6 +1254,274 @@ static void test_totp_secret_length_is_limited() {
     EXPECT(getTotpSecret("a") == "" && getTotpSecret("b") == "JBSWY3DPEHPK3PXP");
 }
 
+static void expectClean() {
+    EXPECT(initStorage());
+    EXPECT(!isStorageTampered());
+}
+
+static void test_every_write_path_survives_reboot() {
+    std::string priv = hexRepeat("11", 32);
+    uint8_t blob[40] = {9};
+    expectClean();
+    EXPECT(createPin("1234"));
+    expectClean();
+    EXPECT(verifyPin("1234"));
+    deriveStorageKey("1234");
+    EXPECT(upgradeVaultKdf("1234"));
+    expectClean();
+    EXPECT(savePassword("a.com", "bob", "pw-one"));
+    expectClean();
+    EXPECT(savePassword("b.com", "eve", "pw-two"));
+    EXPECT(deletePassword("b.com", "eve"));
+    expectClean();
+    EXPECT(saveTotpSecret("gh", "JBSWY3DPEHPK3PXP"));
+    expectClean();
+    EXPECT(saveTotpSecret("gl", "GEZDGNBVGY3TQOJQ"));
+    EXPECT(deleteTotpSecret("gl"));
+    expectClean();
+    EXPECT(savePk("aa11", "example.com", "0102", "alice", priv.c_str(), -7, 1, "", ""));
+    expectClean();
+    EXPECT(savePk("bb22", "other.com", "0304", "bob", priv.c_str(), -7, 1, "", ""));
+    EXPECT(deletePasskeyRecord("bb22"));
+    expectClean();
+    EXPECT(savePk("cc33", "gone.com", "05", "carol", priv.c_str(), -7, 1, "", ""));
+    EXPECT(deleteFidoWebsite("gone.com"));
+    expectClean();
+    EXPECT(setLargeBlobArray(blob, sizeof blob));
+    expectClean();
+    setMinPinLength(6);
+    expectClean();
+    setForcePinChange(true);
+    expectClean();
+    deriveStorageKey("1234");
+    EXPECT(rekeyVaultForNewPin("567890"));
+    expectClean();
+    uint8_t pre[16];
+    pinPre("567890", pre);
+    EXPECT(changePinFromHash(pre, "246810") == PIN_CHANGE_OK);
+    expectClean();
+    host_set_fido_source(FIDO_KEY_SRC_EFUSE_HMAC);
+    expectClean();
+    expectClean();
+    EXPECT(getPk("aa11").ok);
+    deriveStorageKey("246810");
+    EXPECT(getPasswordFromStorage("a.com", "bob") == "pw-one");
+    EXPECT(getTotpSecret("gh") == "JBSWY3DPEHPK3PXP");
+    clearAllStoredPasswords();
+    expectClean();
+    resetFido2System();
+    expectClean();
+    EXPECT(createPin("1234"));
+    factoryResetSystem();
+    expectClean();
+    host_set_fido_source(FIDO_KEY_SRC_NVS_SECRET);
+}
+
+static void test_restored_old_files_are_detected() {
+    const char *files[] = {"/passwords.json", "/totp.json", "/passkeys.bin", "/pin.txt", "/largeblob.bin", "/fido_min_pin.txt", "/fido_force_pin.txt"};
+    std::string priv = hexRepeat("11", 32);
+    uint8_t blob[20] = {1};
+    for (const char *victim : files) {
+        host_reset_environment();
+        storageMutex = (SemaphoreHandle_t)1;
+        expectClean();
+        EXPECT(createPin("1234"));
+        deriveStorageKey("1234");
+        EXPECT(upgradeVaultKdf("1234"));
+        EXPECT(savePassword("a.com", "bob", "pw-one"));
+        EXPECT(saveTotpSecret("gh", "JBSWY3DPEHPK3PXP"));
+        EXPECT(savePk("aa11", "example.com", "0102", "alice", priv.c_str(), -7, 1, "", ""));
+        EXPECT(setLargeBlobArray(blob, sizeof blob));
+        setMinPinLength(5);
+        setForcePinChange(true);
+        Bytes old = fsFile(victim);
+        EXPECT(savePassword("c.com", "kim", "pw-new"));
+        EXPECT(saveTotpSecret("aws", "GEZDGNBVGY3TQOJQ"));
+        EXPECT(savePk("bb22", "other.com", "0304", "bob", priv.c_str(), -7, 1, "", ""));
+        blob[0]++;
+        EXPECT(setLargeBlobArray(blob, sizeof blob));
+        setMinPinLength(6);
+        setForcePinChange(false);
+        EXPECT(createPin("999999"));
+        expectClean();
+        fsFile(victim) = old;
+        EXPECT(initStorage());
+        EXPECT(isStorageTampered());
+        EXPECT(fsFile(victim) == old);
+        EXPECT(initStorage());
+        EXPECT(isStorageTampered());
+        factoryResetSystem();
+        EXPECT(!isStorageTampered());
+        expectClean();
+        host_fs()[victim] = old;
+        EXPECT(initStorage());
+        EXPECT(isStorageTampered());
+        host_fs().erase(victim);
+        expectClean();
+    }
+    host_reset_environment();
+    storageMutex = (SemaphoreHandle_t)1;
+    expectClean();
+    EXPECT(createPin("1234"));
+    host_fs().erase("/pin.txt");
+    EXPECT(initStorage());
+    EXPECT(isStorageTampered());
+    factoryResetSystem();
+}
+
+static void test_interrupted_write_is_not_reported_as_tampering() {
+    expectClean();
+    EXPECT(createPin("1234"));
+    host_nvs()["s_pin"][0] = 1;
+    fsFile("/pin.txt") = Bytes{'x'};
+    expectClean();
+    fsFile("/pin.txt") = Bytes{'y'};
+    EXPECT(initStorage());
+    EXPECT(isStorageTampered());
+    factoryResetSystem();
+}
+
+static void test_planted_passkey_temp_file_is_ignored() {
+    std::string priv = hexRepeat("11", 32);
+    expectClean();
+    EXPECT(savePk("aa11", "example.com", "0102", "alice", priv.c_str(), -7, 1, "", ""));
+    Bytes old = fsFile("/passkeys.bin");
+    EXPECT(deletePasskeyRecord("aa11"));
+    host_fs()["/passkeys.tmp"] = old;
+    host_fs().erase("/passkeys.bin");
+    EXPECT(initStorage());
+    EXPECT(!getPk("aa11").ok);
+    factoryResetSystem();
+}
+
+static void test_ciphertexts_are_bound_to_their_record() {
+    std::string priv = hexRepeat("11", 32);
+    expectClean();
+    EXPECT(createPin("1234"));
+    deriveStorageKey("1234");
+    EXPECT(upgradeVaultKdf("1234"));
+    EXPECT(savePassword("a.com", "bob", "pw-one"));
+    EXPECT(savePassword("evil.com", "bob", "pw-two"));
+    EXPECT(saveTotpSecret("gh", "JBSWY3DPEHPK3PXP"));
+    EXPECT(saveTotpSecret("aws", "GEZDGNBVGY3TQOJQ"));
+    JsonDocument doc;
+    String raw;
+    raw.s = fileText("/passwords.json");
+    deserializeJson(doc, raw);
+    String stolen = doc["a.com"]["bob"].as<String>();
+    doc["evil.com"]["bob"] = stolen;
+    String moved;
+    serializeJson(doc, moved);
+    fsFile("/passwords.json").assign(moved.s.begin(), moved.s.end());
+    EXPECT(getPasswordFromStorage("evil.com", "bob") == "");
+    EXPECT(getPasswordFromStorage("a.com", "bob") == "pw-one");
+    raw.s = fileText("/totp.json");
+    JsonDocument totp;
+    deserializeJson(totp, raw);
+    String ghValue = totp["gh"].as<String>();
+    totp["aws"] = ghValue;
+    String movedTotp;
+    serializeJson(totp, movedTotp);
+    fsFile("/totp.json").assign(movedTotp.s.begin(), movedTotp.s.end());
+    EXPECT(getTotpSecret("aws") == "");
+    EXPECT(getTotpSecret("gh") == "JBSWY3DPEHPK3PXP");
+
+    Bytes legacyFrame = frame(1, -7, "dd44", "bank.example", encPayload("0102\nbob\nPRIV"));
+    fsFile("/passkeys.bin") = legacyFrame;
+    host_nvs()["s_pk"] = Bytes(33, 0);
+    host_nvs()["s_pk"][0] = 1;
+    host_nvs()["s_pw"][0] = 1;
+    host_nvs()["s_totp"][0] = 1;
+    expectClean();
+    EXPECT(!getPk("dd44").ok);
+
+    host_fs().erase("/passkeys.bin");
+    host_nvs()["s_pk"][0] = 1;
+    expectClean();
+    EXPECT(savePk("aa11", "example.com", "0102", "alice", priv.c_str(), -7, 1, "", ""));
+    Bytes &f = fsFile("/passkeys.bin");
+    std::string text(f.begin(), f.end());
+    size_t at = text.find("example.com");
+    EXPECT(at != std::string::npos);
+    f[at] = 'X';
+    EXPECT(!getPk("aa11").ok);
+    factoryResetSystem();
+}
+
+static void test_counters_move_to_nvs() {
+    fsFile("/failures.txt") = Bytes{'4'};
+    fsFile("/fido_uv_fail.txt") = Bytes{'6'};
+    expectClean();
+    EXPECT(getFailedPinAttempts() == 4 && getFailedUvAttempts() == 6);
+    EXPECT(!fsHas("/failures.txt") && !fsHas("/fido_uv_fail.txt"));
+    fsFile("/failures.txt") = Bytes{'1'};
+    expectClean();
+    EXPECT(getFailedPinAttempts() == 4);
+    for (int i = 0; i < 300; i++) incrementFailedUvAttempts();
+    EXPECT(getFailedUvAttempts() == 255);
+    factoryResetSystem();
+    EXPECT(getFailedPinAttempts() == 0 && getFailedUvAttempts() == 0);
+}
+
+static void test_sign_counts_are_per_credential() {
+    expectClean();
+    startCredentialSignCount("aa01");
+    startCredentialSignCount("bb02");
+    EXPECT(nextCredentialSignCount("aa01", 0) == 1);
+    EXPECT(nextCredentialSignCount("aa01", 1) == 2);
+    EXPECT(nextCredentialSignCount("bb02", 2) == 1);
+    expectClean();
+    EXPECT(nextCredentialSignCount("aa01", 2) == 3);
+    EXPECT(nextCredentialSignCount("unknown", 40) == 41);
+    EXPECT(nextCredentialSignCount("unknown", 41) == 42);
+    startCredentialSignCount("aa01");
+    EXPECT(nextCredentialSignCount("aa01", 42) == 1);
+    for (int i = 0; i < 600; i++) startCredentialSignCount(String("filler") + String(i));
+    EXPECT(fsFile("/sign_counts.bin").size() == 512 * 12);
+    EXPECT(nextCredentialSignCount("bb02", 42) == 43);
+    expectClean();
+    Bytes old = fsFile("/sign_counts.bin");
+    EXPECT(nextCredentialSignCount("bb02", 43) == 44);
+    fsFile("/sign_counts.bin") = old;
+    EXPECT(initStorage());
+    EXPECT(isStorageTampered());
+    factoryResetSystem();
+    EXPECT(!fsHas("/sign_counts.bin"));
+    expectClean();
+}
+
+static void test_pin_attempt_is_counted_before_it_is_checked() {
+    expectClean();
+    EXPECT(createPin("1234"));
+    for (int i = 0; i < 9; i++) verifyPin("bad");
+    EXPECT(getFailedPinAttempts() == 9);
+    EXPECT(verifyPin("1234"));
+    EXPECT(getFailedPinAttempts() == 0 && !host_restarted());
+    uint8_t wrong[16] = {0};
+    EXPECT(!verifyFidoPinHashInternal(wrong));
+    EXPECT(getFailedPinAttempts() == 1);
+    factoryResetSystem();
+}
+
+static void test_stateless_cred_protect_is_stored() {
+    uint8_t uid[4] = {1, 2, 3, 4}, out[256];
+    std::string priv = hexRepeat("33", 32);
+    for (int level = 1; level <= 3; level++) {
+        size_t len = 0;
+        EXPECT(wrapStatelessCredential("cp.example", uid, 4, "alice", priv.c_str(), -7, out, sizeof out, len, level));
+        String u, n, p;
+        int a = 0, cp = 0;
+        EXPECT(unwrapStatelessCredential(out, len, "cp.example", u, n, p, a, &cp));
+        EXPECT(cp == level && p == priv.c_str());
+    }
+    size_t len = 0;
+    EXPECT(!wrapStatelessCredential("cp.example", uid, 4, "a", priv.c_str(), -7, out, sizeof out, len, 0));
+    EXPECT(!wrapStatelessCredential("cp.example", uid, 4, "a", priv.c_str(), -7, out, sizeof out, len, 4));
+    Bytes longUid = seqBytes(64, 1);
+    EXPECT(wrapStatelessCredential("cp.example", longUid.data(), 64, String(std::string(32, 'n').c_str()), priv.c_str(), -7, out, 224, len, 3));
+    EXPECT(len <= 224);
+}
+
 int main() {
     RUN(test_passkey_roundtrip);
     RUN(test_passkey_username_special_chars);
@@ -1287,6 +1566,15 @@ int main() {
     RUN(test_factory_reset_invalidates_credentials);
     RUN(test_base32_never_writes_past_capacity);
     RUN(test_totp_secret_length_is_limited);
+    RUN(test_every_write_path_survives_reboot);
+    RUN(test_restored_old_files_are_detected);
+    RUN(test_interrupted_write_is_not_reported_as_tampering);
+    RUN(test_planted_passkey_temp_file_is_ignored);
+    RUN(test_ciphertexts_are_bound_to_their_record);
+    RUN(test_counters_move_to_nvs);
+    RUN(test_stateless_cred_protect_is_stored);
+    RUN(test_sign_counts_are_per_credential);
+    RUN(test_pin_attempt_is_counted_before_it_is_checked);
     printf("\n%d assertions passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

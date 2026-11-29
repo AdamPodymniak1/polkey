@@ -16,6 +16,7 @@ void initFingerprintSensor();
 bool enrollFingerprint(String &errorOut);
 uint8_t findFreeFingerprintSlot();
 void updateFingerprintAsync();
+void cancelPendingRelease();
 void deleteAllFingerprints();
 void setFingerprintLed(bool on);
 

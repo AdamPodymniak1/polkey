@@ -27,6 +27,12 @@ test_ctap_validate: test_ctap_validate.cpp ../../src/CtapValidate.cpp ../../src/
 validate: test_ctap_validate
 	$(ASAN_ENV) ./test_ctap_validate
 
+test_security_logic: test_security_logic.cpp ../../src/TouchArbiter.cpp ../../src/PinTokens.cpp ../../src/PasswordGenerator.cpp ../../include/TouchArbiter.h ../../include/PinTokens.h ../../include/PinThrottle.h ../../include/PasswordGenerator.h
+	$(CXX) -std=c++17 -g -O1 -Wall -Wextra -I../../include $(SAN) $(filter %.cpp,$^) -o $@ -lcrypto
+
+logic: test_security_logic
+	$(ASAN_ENV) ./test_security_logic
+
 STORAGE_SRC = test_storage.cpp mocks.cpp ../../src/Globals.cpp
 STORAGE_FLAGS = -DARDUINO=10800 -I$(JSON)
 
@@ -48,4 +54,4 @@ storage-legacy: test_storage_legacy
 	./test_storage_legacy
 
 clean:
-	rm -rf fuzz_cbor fuzz_cbor_lf test_cbor_strict test_storage test_storage_legacy legacy
+	rm -rf fuzz_cbor fuzz_cbor_lf test_cbor_strict test_security_logic test_storage test_storage_legacy legacy

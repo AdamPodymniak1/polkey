@@ -271,7 +271,7 @@ bool getFidoKeyForSource(int source, byte *outKey256) {
 }
 void getFidoHardwareKey(byte *outKey256) { getFidoKeyForSource(g_fidoSource, outKey256); }
 
-String encryptStoragePayload(const String &plainText, const byte *key256) {
+String encryptStoragePayload(const String &plainText, const byte *key256, const String &aad) {
     uint8_t iv[12];
     RAND_bytes(iv, 12);
     size_t len = plainText.length();
@@ -282,13 +282,15 @@ String encryptStoragePayload(const String &plainText, const byte *key256) {
     EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr);
     EVP_EncryptInit_ex(ctx, nullptr, nullptr, key256, iv);
     int outl = 0, fin = 0;
+    int aadLen = 0;
+    if (aad.length()) EVP_EncryptUpdate(ctx, nullptr, &aadLen, (const uint8_t *)aad.c_str(), (int)aad.length());
     EVP_EncryptUpdate(ctx, cipher.data(), &outl, (const uint8_t *)plainText.c_str(), (int)len);
     EVP_EncryptFinal_ex(ctx, cipher.data() + outl, &fin);
     EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag);
     EVP_CIPHER_CTX_free(ctx);
     return toHex(iv, 12) + ":" + toHex(cipher.data(), len) + ":" + toHex(tag, 16);
 }
-String decryptStoragePayload(const String &payload, const byte *key256) {
+String decryptStoragePayload(const String &payload, const byte *key256, const String &aad) {
     int c1 = payload.indexOf(':');
     int c2 = payload.indexOf(':', c1 + 1);
     if (c1 == -1 || c2 == -1) return "";
@@ -308,6 +310,8 @@ String decryptStoragePayload(const String &payload, const byte *key256) {
     EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr);
     EVP_DecryptInit_ex(ctx, nullptr, nullptr, key256, iv);
     int outl = 0, fin = 0;
+    int aadLen = 0;
+    if (aad.length()) EVP_DecryptUpdate(ctx, nullptr, &aadLen, (const uint8_t *)aad.c_str(), (int)aad.length());
     EVP_DecryptUpdate(ctx, plain.data(), &outl, cipher.data(), (int)cl);
     EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, tag);
     int ok = EVP_DecryptFinal_ex(ctx, plain.data() + outl, &fin);

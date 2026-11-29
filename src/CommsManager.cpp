@@ -1,6 +1,13 @@
 #include "CommsManager.h"
 #include "CryptoManager.h"
 
+static void sendLine(const String &line) {
+    if (terminalMutex != NULL) xSemaphoreTake(terminalMutex, portMAX_DELAY);
+    Terminal.println(line);
+    Terminal.flush();
+    if (terminalMutex != NULL) xSemaphoreGive(terminalMutex);
+}
+
 void CommsManager::sendEvent(const String& module, const String& event, JsonDocument* data) {
     JsonDocument doc;
     doc["type"] = "event";
@@ -11,8 +18,7 @@ void CommsManager::sendEvent(const String& module, const String& event, JsonDocu
     }
     String output;
     serializeJson(doc, output);
-    Terminal.println(output);
-    Terminal.flush();
+    sendLine(output);
 }
 
 void CommsManager::sendError(const String& module, const String& errCode, const String& message) {
@@ -25,6 +31,5 @@ void CommsManager::sendError(const String& module, const String& errCode, const 
     }
     String output;
     serializeJson(doc, output);
-    Terminal.println(output);
-    Terminal.flush();
+    sendLine(output);
 }

@@ -1,6 +1,10 @@
 let port, reader, keepReading = false;
-let aesKey = null;
+let tunnel = null;
+let pendingPairing = null;
 let localKeyPair = null;
+let sendQueue = Promise.resolve();
+const TUNNEL_LABEL = "polkey-tunnel-v2";
+const PENDING_FILL_MS = 30000;
 let isConnected = false;
 let authState = "UNKNOWN";
 let pendingAutoGenerate = null;
@@ -61,15 +65,10 @@ async function connect() {
         sendBtn.disabled = false;
         keepReading = true;
         isConnected = true;
-        aesKey = null;
 
         readLoop();
 
-        localKeyPair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
-        const pubKeyRaw = await crypto.subtle.exportKey("raw", localKeyPair.publicKey);
-        
-        terminal.innerText += "[System] Initiating Handshake...\n";
-        await sendRaw(`DH_INIT:${bufferToHex(pubKeyRaw)}\n`);
+        await startHandshake();
     } catch (err) {
         terminal.innerText += `[System Error] Initialization failed\n`;
     }
@@ -78,12 +77,14 @@ async function connect() {
 async function disconnect() {
     if (port && port.writable) {
         try {
-            await sendSecure({ cmd: "DISCONNECT" });
+            if (tunnel) await sendSecure({ cmd: "DISCONNECT" });
             await new Promise(resolve => setTimeout(resolve, 100));
         } catch (err) {}
     }
     keepReading = false;
     isConnected = false;
+    tunnel = null;
+    pendingPairing = null;
     setAuthState("UNKNOWN");
     pendingAutoGenerate = null;
     pendingGetPassword = null;
@@ -110,7 +111,18 @@ function processIncomingLine(text) {
     if (jsonMsg) {
         if (jsonMsg.type === "event") {
             if (jsonMsg.module === "SYS" && jsonMsg.event === "BOOT") {
+                if (jsonMsg.data && jsonMsg.data.storage_tampered) {
+                    terminal.innerText += "[System] Storage was modified outside the device. Only a factory reset is possible.\n";
+                }
                 setAuthState(jsonMsg.data && jsonMsg.data.pin_set ? "PIN_REQ" : "NEW_PIN_REQ");
+            } else if (jsonMsg.module === "SECURITY" && jsonMsg.event === "SESSION_EXPIRED") {
+                pendingAutoGenerate = null;
+                pendingGetPassword = null;
+                setAuthState("PIN_REQ");
+            } else if (jsonMsg.module === "AUTH" && jsonMsg.event === "TOUCH_REQUIRED") {
+                if (authState === "READY") setAuthState("AWAITING_FINGERPRINT");
+            } else if (jsonMsg.module === "AUTH" && jsonMsg.event === "TOUCH_ACCEPTED") {
+                if (authState === "AWAITING_FINGERPRINT") setAuthState("READY");
             } else if (jsonMsg.module === "AUTH" && jsonMsg.event === "PIN_CREATED") {
                 setAuthState("PIN_REQ");
             } else if (jsonMsg.module === "SECURITY" && jsonMsg.event === "PIN_OK") {
@@ -156,10 +168,17 @@ function processIncomingLine(text) {
             }
         } else if (jsonMsg.type === "error") {
             if (jsonMsg.module === "PASS") pendingAutoGenerate = null;
+            if (jsonMsg.error_code === "TOUCH_TIMEOUT" || jsonMsg.error_code === "TOUCH_CANCELLED") {
+                pendingGetPassword = null;
+                if (authState === "AWAITING_FINGERPRINT") setAuthState("READY");
+            }
             if (jsonMsg.error_code === "PIN_REQ") setAuthState("PIN_REQ");
             else if (jsonMsg.error_code === "NEW_PIN_REQ") setAuthState("NEW_PIN_REQ");
             else if (jsonMsg.error_code === "BAD_PIN_ATTEMPT") terminal.innerText += "Wrong PIN\n";
             else if (jsonMsg.module === "BACKUP") {
+                dispatchBackupEvent(jsonMsg);
+            }
+            else if (jsonMsg.module === "AUTH") {
                 dispatchBackupEvent(jsonMsg);
             }
             else if (jsonMsg.error_code === "NOT_FOUND") {
@@ -238,7 +257,7 @@ async function runBackupExport(passphrase) {
 
         const doneMsg = await waitForBackupEvent((m) =>
             (m.type === "event" && m.module === "BACKUP" && m.event === "EXPORT_DONE") ||
-            (m.type === "error" && m.module === "BACKUP"),
+            (m.type === "error" && (m.module === "BACKUP" || m.module === "AUTH")),
         60000);
         if (doneMsg.type === "error") throw new Error(doneMsg.message || doneMsg.error_code);
 
@@ -299,8 +318,8 @@ async function runBackupImport(hexBlob, sha256, passphrase, overwrite) {
 
         const doneMsg = await waitForBackupEvent((m) =>
             (m.type === "event" && m.module === "BACKUP" && m.event === "IMPORT_DONE") ||
-            (m.type === "error" && m.module === "BACKUP"),
-        30000);
+            (m.type === "error" && (m.module === "BACKUP" || m.module === "AUTH")),
+        60000);
         if (doneMsg.type === "error") throw new Error(doneMsg.message || doneMsg.error_code);
 
         const data = doneMsg.data || {};
@@ -331,69 +350,157 @@ async function fillCredentialsInTab(target, passwordValue) {
     } catch (e) {}
 }
 
+function concatBytes(...parts) {
+    const total = parts.reduce((sum, part) => sum + part.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+        out.set(part, offset);
+        offset += part.length;
+    }
+    return out;
+}
+
+async function startHandshake() {
+    tunnel = null;
+    pendingPairing = null;
+    showPairingPanel(false);
+    localKeyPair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+    const pubKeyRaw = await crypto.subtle.exportKey("raw", localKeyPair.publicKey);
+    terminal.innerText += "[System] Initiating Handshake...\n";
+    await sendRaw(`DH_INIT:${bufferToHex(pubKeyRaw)}\n`);
+}
+
+async function pairingCode(identity) {
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", identity));
+    const hex = bufferToHex(digest.slice(0, 4)).toUpperCase();
+    return `${hex.slice(0, 4)}-${hex.slice(4)}`;
+}
+
+async function deriveDirectionKey(base, direction, transcript) {
+    const macKey = await crypto.subtle.importKey("raw", base, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const raw = await crypto.subtle.sign("HMAC", macKey, concatBytes(new TextEncoder().encode(direction), transcript));
+    return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function establishTunnel(ack) {
+    const parts = ack.split(":");
+    if (parts.length !== 3 || !localKeyPair) throw new Error("Malformed handshake reply");
+    const [devicePub, identityPub, signature] = parts.map(hexToBuffer);
+    if (devicePub.length !== 65 || identityPub.length !== 65 || signature.length !== 64) throw new Error("Malformed handshake reply");
+
+    const hostPub = new Uint8Array(await crypto.subtle.exportKey("raw", localKeyPair.publicKey));
+    const transcript = concatBytes(new TextEncoder().encode(TUNNEL_LABEL), hostPub, devicePub);
+    const identityKey = await crypto.subtle.importKey("raw", identityPub, { name: 'ECDSA', namedCurve: 'P-256' }, false, ["verify"]);
+    const genuine = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, identityKey, signature, transcript);
+    if (!genuine) throw new Error("Device signature is not valid");
+
+    const peer = await crypto.subtle.importKey("raw", devicePub, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+    const shared = await crypto.subtle.deriveBits({ name: 'ECDH', public: peer }, localKeyPair.privateKey, 256);
+    const base = await crypto.subtle.digest("SHA-256", shared);
+    localKeyPair = null;
+
+    const candidate = {
+        sendKey: await deriveDirectionKey(base, "h2d", transcript),
+        receiveKey: await deriveDirectionKey(base, "d2h", transcript),
+        sendCounter: 0,
+        receiveCounter: -1,
+        identity: bufferToHex(identityPub)
+    };
+
+    const stored = (await chrome.storage.local.get("pinnedDevice")).pinnedDevice;
+    if (stored === candidate.identity) {
+        await activateTunnel(candidate);
+    } else {
+        await requestPairing(candidate, await pairingCode(identityPub), !!stored);
+    }
+}
+
+function showPairingPanel(visible) {
+    const panel = document.getElementById('pairingPanel');
+    if (panel) panel.style.display = visible ? 'block' : 'none';
+}
+
+async function requestPairing(candidate, code, identityChanged) {
+    pendingPairing = candidate;
+    document.getElementById('pairingMessage').innerText = identityChanged
+        ? "WARNING: this is not the device paired before. This is expected only after a factory reset or with a different device. Compare the code with the one on the device screen."
+        : "New device. Compare this code with the one on the device screen before pairing.";
+    document.getElementById('pairingCode').innerText = code;
+    showPairingPanel(true);
+    setAuthState("PAIRING_REQ");
+    try {
+        const tab = await chrome.tabs.getCurrent();
+        if (tab) await chrome.tabs.update(tab.id, { active: true });
+    } catch (e) {}
+}
+
+async function confirmPairing() {
+    if (!pendingPairing) return;
+    const candidate = pendingPairing;
+    pendingPairing = null;
+    await chrome.storage.local.set({ pinnedDevice: candidate.identity });
+    showPairingPanel(false);
+    await activateTunnel(candidate);
+}
+
+async function rejectPairing() {
+    pendingPairing = null;
+    showPairingPanel(false);
+    terminal.innerText += "[System] Pairing cancelled.\n";
+    await disconnect();
+}
+
+async function activateTunnel(candidate) {
+    tunnel = candidate;
+    terminal.innerText += "[System] Secure Tunnel Established.\n";
+    await sendSecure({ cmd: "RESTART_SYSTEM" });
+}
+
+async function handleSerialLine(line) {
+    if (line.startsWith("DH_ACK:")) {
+        try {
+            await establishTunnel(line.slice(7).trim());
+        } catch (error) {
+            terminal.innerText += `[System Error] Handshake rejected: ${error.message}\n`;
+        }
+        return;
+    }
+    if (line.startsWith("ENC:")) {
+        const current = tunnel;
+        if (!current) return;
+        const parts = line.slice(4).split(":");
+        if (parts.length !== 2 || parts[0].length !== 24) return;
+        const iv = hexToBuffer(parts[0]);
+        const counter = Number(BigInt("0x" + bufferToHex(iv.slice(4))));
+        if (iv[0] || iv[1] || iv[2] || iv[3] || counter <= current.receiveCounter) return;
+        try {
+            const decrypted = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, current.receiveKey, hexToBuffer(parts[1]));
+            current.receiveCounter = counter;
+            processIncomingLine(new TextDecoder().decode(decrypted).trim());
+        } catch (e) {}
+        return;
+    }
+    terminal.innerText += `[unencrypted] ${line}\n`;
+}
+
 async function readLoop() {
     reader = port.readable.getReader();
     let rxBuffer = "";
+    const decoder = new TextDecoder();
 
     while (keepReading) {
         try {
             const { value, done } = await reader.read();
             if (done) break;
-            
-            rxBuffer += new TextDecoder().decode(value);
-            let lines = rxBuffer.split('\n');
+
+            rxBuffer += decoder.decode(value, { stream: true });
+            const lines = rxBuffer.split('\n');
             rxBuffer = lines.pop();
 
             for (let line of lines) {
                 line = line.trim();
-                if (!line) continue;
-
-                if (line.includes("DH_ACK:")) {
-                    try {
-                        const rawHexData = line.split("DH_ACK:")[1].trim();
-                        let espPubKeyRaw = hexToBuffer(rawHexData);
-                        
-                        if (espPubKeyRaw.length === 64) {
-                            const normalizedKey = new Uint8Array(65);
-                            normalizedKey[0] = 0x04;
-                            normalizedKey.set(espPubKeyRaw, 1);
-                            espPubKeyRaw = normalizedKey;
-                        }
-                        
-                        const espPubKey = await crypto.subtle.importKey(
-                            "raw", espPubKeyRaw, { name: 'ECDH', namedCurve: 'P-256' }, true, []
-                        );
-                        
-                        const sharedSecret = await crypto.subtle.deriveBits(
-                            { name: 'ECDH', public: espPubKey }, localKeyPair.privateKey, 256
-                        );
-                        
-                        const hash = await crypto.subtle.digest("SHA-256", sharedSecret);
-                        aesKey = await crypto.subtle.importKey("raw", hash, {name: "AES-GCM"}, false, ["encrypt", "decrypt"]);
-                        
-                        terminal.innerText += "[System] Secure Tunnel Established.\n";
-                        await sendSecure({ cmd: "RESTART_SYSTEM" });
-                    } catch (cryptoErr) {
-                        terminal.innerText += `[System Error] Key exchange calculation broken\n`;
-                    }
-                } 
-                else if (line.includes("ENC:")) {
-                    if (!aesKey) continue;
-                    
-                    const cryptoData = line.split("ENC:")[1].trim();
-                    const parts = cryptoData.split(":");
-                    const iv = hexToBuffer(parts[0]);
-                    const cipherWithTag = hexToBuffer(parts[1]);
-                    
-                    try {
-                        const decrypted = await crypto.subtle.decrypt({name: "AES-GCM", iv: iv}, aesKey, cipherWithTag);
-                        const text = new TextDecoder().decode(decrypted);
-                        processIncomingLine(text);
-                    } catch (e) {}
-                } 
-                else {
-                    processIncomingLine(line);
-                }
+                if (line) await handleSerialLine(line);
             }
         } catch (e) { break; }
     }
@@ -406,20 +513,20 @@ async function sendRaw(text) {
     writer.releaseLock();
 }
 
-async function sendSecure(payload) {
+function sendSecure(payload) {
     const text = (typeof payload === "object") ? JSON.stringify(payload) : payload;
-    if (!aesKey) {
-        await sendRaw(text + "\n");
-        return;
-    }
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    
-    const cipherBuffer = await crypto.subtle.encrypt(
-        { name: "AES-GCM", iv: iv }, aesKey, new TextEncoder().encode(text)
-    );
-    
-    const output = `ENC:${bufferToHex(iv)}:${bufferToHex(cipherBuffer)}\n`;
-    await sendRaw(output);
+    sendQueue = sendQueue.then(async () => {
+        const current = tunnel;
+        if (!current) {
+            terminal.innerText += "[System] No secure tunnel, command was not sent.\n";
+            return;
+        }
+        const iv = new Uint8Array(12);
+        new DataView(iv.buffer).setBigUint64(4, BigInt(current.sendCounter++));
+        const cipherBuffer = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, current.sendKey, new TextEncoder().encode(text));
+        await sendRaw(`ENC:${bufferToHex(iv)}:${bufferToHex(cipherBuffer)}\n`);
+    }).catch(() => {});
+    return sendQueue;
 }
 
 const handleSendAction = async () => {
@@ -433,6 +540,8 @@ const handleSendAction = async () => {
 };
 
 document.getElementById('sendBtn').onclick = handleSendAction;
+document.getElementById('pairingConfirm').onclick = confirmPairing;
+document.getElementById('pairingReject').onclick = rejectPairing;
 inputField.addEventListener("keyup", async (event) => { if (event.key === "Enter") await handleSendAction(); });
 
 const CONTENT_SCRIPT_ACTIONS = new Set(["GET_PASSWORD", "AUTO_GENERATE"]);
@@ -448,12 +557,15 @@ function handleContentRequest(message, sender) {
     const login = typeof message.login === "string" ? message.login.trim() : "";
     if (!requester || !login || !isConnected || authState !== "READY") return "ignored";
 
+    const stale = (pending) => !pending || Date.now() - pending.requestedAt > PENDING_FILL_MS;
+    requester.requestedAt = Date.now();
+
     if (message.type === "GET_PASSWORD") {
-        if (pendingGetPassword) return "busy";
+        if (!stale(pendingGetPassword)) return "busy";
         pendingGetPassword = { ...requester, login };
         sendSecure({ cmd: "GET_PASS", site: requester.site, login });
     } else {
-        if (pendingAutoGenerate) return "busy";
+        if (!stale(pendingAutoGenerate)) return "busy";
         pendingAutoGenerate = { ...requester, login };
         sendSecure({ cmd: "SAVE_PASS", site: requester.site, login, autogen: true });
     }

@@ -10,6 +10,32 @@ let currentAuthState = "UNKNOWN";
 let lastRefreshedEpochStep = -1;
 let totpAnimationFrameId = null;
 
+const DEVICE_ERRORS = {
+    TOUCH_BUSY: "The device is waiting for another confirmation.",
+    TOUCH_TIMEOUT: "No confirmation on the device, operation cancelled.",
+    TOUCH_CANCELLED: "Operation cancelled on the device.",
+    UNKNOWN_FINGER: "Finger not recognised.",
+    STORAGE_TAMPERED: "Storage was modified outside the device. Only a factory reset is possible."
+};
+
+function showAuthNotice(text) {
+    let notice = document.getElementById("pinErr");
+    if (!notice) {
+        notice = document.createElement("div");
+        notice.id = "pinErr";
+        notice.style.color = "orange";
+        notice.style.marginBottom = "8px";
+        authSection.insertBefore(notice, pinInput);
+    }
+    notice.innerText = text;
+    setTimeout(() => { if (notice.innerText === text) notice.innerText = ""; }, 15000);
+}
+
+function showDeviceNotice(text, color) {
+    if (isAuthenticated) showMsg(text, color);
+    else showAuthNotice(text);
+}
+
 function showMsg(text, color = "#00ffff") {
     vaultMsg.innerText = text;
     vaultMsg.style.color = color;
@@ -75,7 +101,11 @@ function checkStatus() {
                 navTabs.style.display = 'none';
                 document.querySelector('[data-tab="tab-status"]').click();
                 
-                if (response.authState === "PIN_REQ" || response.authState === "NEW_PIN_REQ") {
+                if (response.authState === "PAIRING_REQ") {
+                    statusDiv.innerText = "Confirm pairing in the terminal tab";
+                    statusDiv.style.color = "orange";
+                    authSection.style.display = 'none';
+                } else if (response.authState === "PIN_REQ" || response.authState === "NEW_PIN_REQ") {
                     statusDiv.innerText = response.authState === "PIN_REQ" ? "PIN REQUIRED" : "NEW PIN REQUIRED";
                     statusDiv.style.color = "orange";
                     authSection.style.display = 'block';
@@ -109,13 +139,6 @@ document.getElementById('disconnectBtn').onclick = () => {
     });
 };
 
-function getFaviconUrl(domain) {
-    let clean = domain.toLowerCase().trim();
-    if (clean.includes(':')) clean = clean.split(':')[0];
-    if (!clean.includes('.')) clean = 'localhost';
-    return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(clean)}&sz=32`;
-}
-
 function createElement(tag, className, text) {
     const element = document.createElement(tag);
     if (className) element.className = className;
@@ -124,13 +147,12 @@ function createElement(tag, className, text) {
 }
 
 function createFavicon(domain) {
-    const img = createElement('img', 'item-favicon');
-    img.onerror = () => {
-        img.onerror = null;
-        img.src = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='%2300ffff'><circle cx='8' cy='8' r='5'/></svg>";
-    };
-    img.src = getFaviconUrl(String(domain));
-    return img;
+    const name = String(domain).trim().replace(/^www\./i, '');
+    const icon = createElement('span', 'item-favicon item-letter', (name.charAt(0) || '?').toUpperCase());
+    let hue = 0;
+    for (const ch of name.toLowerCase()) hue = (hue * 31 + ch.charCodeAt(0)) % 360;
+    icon.style.background = `hsl(${hue}, 55%, 35%)`;
+    return icon;
 }
 
 function renderStats(total, used, free, usage, passCount, passkeyCount = 0) {
@@ -633,23 +655,20 @@ chrome.runtime.onMessage.addListener((message, sender) => {
                 document.getElementById('btnListTotp').click();
             } else if (json.module === "AUTH" && json.event === "PIN_UPDATED") {
                 showMsg("PIN successfully updated!", "lime");
+            } else if (json.module === "AUTH" && json.event === "TOUCH_REQUIRED" && json.data) {
+                showDeviceNotice(`Confirm on the device: ${json.data.operation}`, "orange");
+            } else if (json.module === "AUTH" && json.event === "PIN_DELAY" && json.data) {
+                showDeviceNotice(`Wait ${json.data.seconds} s, then touch the device.`, "orange");
             }
         } else if (json.type === "error") {
             if (json.error_code === "BAD_PIN_ATTEMPT") {
                 if (isAuthenticated) {
                     showMsg("Wrong current PIN", "orange");
                 } else {
-                    let pinErr = document.getElementById("pinErr");
-                    if (!pinErr) {
-                        pinErr = document.createElement("div");
-                        pinErr.id = "pinErr";
-                        pinErr.style.color = "orange";
-                        pinErr.style.marginBottom = "8px";
-                        authSection.insertBefore(pinErr, pinInput);
-                    }
-                    pinErr.innerText = "Wrong PIN - " + json.message;
-                    setTimeout(() => { if (pinErr) pinErr.innerText = ""; }, 3500);
+                    showAuthNotice("Wrong PIN - " + json.message);
                 }
+            } else if (DEVICE_ERRORS[json.error_code]) {
+                showDeviceNotice(DEVICE_ERRORS[json.error_code], "orange");
             } else if (json.error_code === "INVALID_SECRET") {
                 showMsg("Invalid TOTP secret.", "orange");
             } else if (json.error_code === "PIN_CHANGE_REQ") {

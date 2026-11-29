@@ -2,11 +2,13 @@
 #define CRYPTO_MANAGER_H
 
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include "mbedtls/gcm.h"
 #include "mbedtls/md.h"
 
 extern bool encryptionActive;
-extern byte aesKey[32];
+extern SemaphoreHandle_t terminalMutex;
 
 // Shared crypto helpers cover the serial tunnel, vault records, and WebAuthn keys.
 void initCrypto();
@@ -14,13 +16,15 @@ size_t fromHex(const String &hex, byte *output, size_t max_len);
 String toHex(const byte *data, size_t len);
 String encryptMsg(const String &plainText);
 String decryptMsg(const String &encryptedPayload);
-void processHandshake(const String &browserPubKeyHex);
+bool processHandshake(const String &browserPubKeyHex);
+void closeTunnel();
+String tunnelPairingCode(const uint8_t *identityPublic65);
 
 String generateRandomPassword(size_t length = 16);
 String hashSHA256(const String &input);
 
-String encryptStoragePayload(const String &plainText, const byte *key256);
-String decryptStoragePayload(const String &payload, const byte *key256);
+String encryptStoragePayload(const String &plainText, const byte *key256, const String &aad = String(""));
+String decryptStoragePayload(const String &payload, const byte *key256, const String &aad = String(""));
 
 bool generateKeypairP256(uint8_t *privateKeyOut, uint8_t *publicKeyOut65);
 bool signECDSA_P256(const uint8_t *privateKey32, const uint8_t *digest32, size_t digestLen, uint8_t *sigDerOut, size_t *sigDerLenOut);

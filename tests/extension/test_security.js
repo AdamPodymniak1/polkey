@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
+const { webcrypto } = require("crypto");
 
 const plugin = path.join(__dirname, "..", "..", "plugin");
 const read = (name) => fs.readFileSync(path.join(plugin, name), "utf8");
@@ -18,18 +19,23 @@ function stubElement() {
     return { innerText: "", value: "", disabled: false, scrollTop: 0, scrollHeight: 0, addEventListener() {}, style: {} };
 }
 
-function loadDashboard(tabUrl) {
+function loadDashboard(tabUrl, store = {}) {
+    const elements = {};
+    const written = [];
     const listeners = [];
     const sent = [];
     const filled = [];
     const state = { tabUrl };
     const context = {
-        URL, TextEncoder, TextDecoder, setTimeout, console,
+        URL, TextEncoder, TextDecoder, setTimeout, console, BigInt,
+        crypto: webcrypto,
         sent,
-        document: { getElementById: stubElement },
+        written,
+        document: { getElementById: (id) => (elements[id] = elements[id] || stubElement()) },
         window: { addEventListener() {}, close() {} },
         navigator: { serial: { getPorts: async () => [], addEventListener() {} } },
         chrome: {
+            storage: { local: { get: async (key) => ({ [key]: store[key] }), set: async (values) => Object.assign(store, values) } },
             runtime: {
                 id: ID,
                 getURL: (p) => BASE + p,
@@ -37,6 +43,8 @@ function loadDashboard(tabUrl) {
                 onMessage: { addListener: (f) => listeners.push(f) }
             },
             tabs: {
+                getCurrent: async () => ({ id: 1 }),
+                update: async () => {},
                 get: async (id) => ({ id, url: state.tabUrl }),
                 sendMessage: async (id, message) => { filled.push({ id, message }); }
             }
@@ -45,13 +53,119 @@ function loadDashboard(tabUrl) {
     vm.createContext(context);
     vm.runInContext(read("security.js"), context);
     vm.runInContext(read("dashboard.js"), context);
-    vm.runInContext("isConnected = true; authState = 'READY'; sendSecure = async (p) => { sent.push(p); };", context);
+    vm.runInContext("var originalSendSecure = sendSecure; isConnected = true; authState = 'READY'; sendSecure = async (p) => { sent.push(p); };", context);
     const deliver = (message, sender) => {
         let reply;
         listeners.forEach((f) => f(message, sender, (r) => { reply = r; }));
         return reply;
     };
-    return { context, deliver, sent, filled, state };
+    return { context, deliver, sent, filled, state, elements, written, store };
+}
+
+const ECDSA = { name: "ECDSA", namedCurve: "P-256" };
+const ECDH = { name: "ECDH", namedCurve: "P-256" };
+const hex = (bytes) => Buffer.from(bytes).toString("hex");
+const text = (value) => new TextEncoder().encode(value);
+
+async function newIdentity() {
+    return webcrypto.subtle.generateKey(ECDSA, true, ["sign", "verify"]);
+}
+
+async function deviceReply(hostHex, identity, tamper = false) {
+    const hostPub = Buffer.from(hostHex, "hex");
+    const ephemeral = await webcrypto.subtle.generateKey(ECDH, true, ["deriveBits"]);
+    const devicePub = Buffer.from(await webcrypto.subtle.exportKey("raw", ephemeral.publicKey));
+    const identityPub = Buffer.from(await webcrypto.subtle.exportKey("raw", identity.publicKey));
+    const transcript = Buffer.concat([Buffer.from("polkey-tunnel-v2"), hostPub, devicePub]);
+    const signature = Buffer.from(await webcrypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, identity.privateKey, transcript));
+    if (tamper) signature[10] ^= 1;
+    const peer = await webcrypto.subtle.importKey("raw", hostPub, ECDH, false, []);
+    const shared = await webcrypto.subtle.deriveBits({ name: "ECDH", public: peer }, ephemeral.privateKey, 256);
+    const base = await webcrypto.subtle.digest("SHA-256", shared);
+    const mac = await webcrypto.subtle.importKey("raw", base, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const direction = async (label) => webcrypto.subtle.importKey("raw",
+        await webcrypto.subtle.sign("HMAC", mac, Buffer.concat([Buffer.from(label), transcript])), "AES-GCM", false, ["encrypt", "decrypt"]);
+    const h2d = await direction("h2d");
+    const d2h = await direction("d2h");
+    const nonce = (counter) => { const iv = Buffer.alloc(12); iv.writeBigUInt64BE(BigInt(counter), 4); return iv; };
+    return {
+        line: `DH_ACK:${hex(devicePub)}:${hex(identityPub)}:${hex(signature)}`,
+        identity: hex(identityPub),
+        async seal(counter, message) {
+            const iv = nonce(counter);
+            const body = await webcrypto.subtle.encrypt({ name: "AES-GCM", iv }, d2h, text(JSON.stringify(message)));
+            return `ENC:${hex(iv)}:${hex(body)}`;
+        },
+        async open(line) {
+            const [, ivHex, bodyHex] = line.trim().split(":");
+            const plain = await webcrypto.subtle.decrypt({ name: "AES-GCM", iv: Buffer.from(ivHex, "hex") }, h2d, Buffer.from(bodyHex, "hex"));
+            return { counter: Number(Buffer.from(ivHex, "hex").readBigUInt64BE(4)), message: JSON.parse(Buffer.from(plain).toString()) };
+        }
+    };
+}
+
+async function startSession(store) {
+    const d = loadDashboard("https://bank.example/", store);
+    vm.runInContext("sendRaw = async (t) => { written.push(t); }; sendSecure = originalSendSecure;", d.context);
+    await vm.runInContext("startHandshake()", d.context);
+    d.hostHex = d.written.shift().trim().slice("DH_INIT:".length);
+    d.line = async (line) => { d.context.incoming = line; await vm.runInContext("handleSerialLine(incoming)", d.context); await vm.runInContext("sendQueue", d.context); };
+    d.state = () => vm.runInContext("authState", d.context);
+    return d;
+}
+
+async function tunnelTests() {
+    const identity = await newIdentity();
+    const attacker = await newIdentity();
+    const store = {};
+
+    let d = await startSession(store);
+    await vm.runInContext("sendSecure({ cmd: 'VERIFY_PIN', pin: '1234' })", d.context);
+    check("nothing is sent before the tunnel exists", d.written.length === 0);
+
+    let device = await deviceReply(d.hostHex, identity, true);
+    await d.line(device.line);
+    check("bad signature is rejected", d.written.length === 0 && d.state() !== "PAIRING_REQ" && !store.pinnedDevice);
+
+    d = await startSession(store);
+    device = await deviceReply(d.hostHex, identity);
+    await d.line(device.line);
+    check("unknown device needs pairing", d.state() === "PAIRING_REQ" && d.written.length === 0 && !store.pinnedDevice);
+    const expectedCode = Buffer.from(await webcrypto.subtle.digest("SHA-256", Buffer.from(device.identity, "hex"))).slice(0, 4).toString("hex").toUpperCase();
+    check("pairing code matches the identity key", d.elements.pairingCode.innerText === `${expectedCode.slice(0, 4)}-${expectedCode.slice(4)}`);
+    await vm.runInContext("confirmPairing()", d.context);
+    await vm.runInContext("sendQueue", d.context);
+    check("confirmed pairing is stored", store.pinnedDevice === device.identity);
+    let opened = await device.open(d.written[0]);
+    check("first command is encrypted with counter 0", opened.counter === 0 && opened.message.cmd === "RESTART_SYSTEM");
+    await vm.runInContext("Promise.all([sendSecure({ cmd: 'A' }), sendSecure({ cmd: 'B' }), sendSecure({ cmd: 'C' })])", d.context);
+    const order = [];
+    for (const line of d.written.slice(1)) order.push(await device.open(line));
+    check("parallel sends keep counter order", order.map((o) => o.counter).join() === "1,2,3" && order.map((o) => o.message.cmd).join() === "A,B,C");
+
+    await d.line('{"type":"event","module":"SECURITY","event":"PIN_OK"}');
+    check("plaintext event is not trusted", d.state() !== "READY");
+    const boot = await device.seal(0, { type: "event", module: "SYS", event: "BOOT", data: { pin_set: true } });
+    await d.line(boot);
+    check("encrypted event is processed", d.state() === "PIN_REQ");
+    const ok = await device.seal(1, { type: "event", module: "SECURITY", event: "PIN_OK" });
+    await d.line(ok);
+    check("later frame accepted", d.state() === "READY");
+    await d.line(boot);
+    check("replayed frame is ignored", d.state() === "READY");
+    await d.line(await device.seal(2, { type: "event", module: "SECURITY", event: "SESSION_EXPIRED" }));
+    check("expired session asks for the PIN", d.state() === "PIN_REQ");
+
+    d = await startSession(store);
+    device = await deviceReply(d.hostHex, identity);
+    await d.line(device.line);
+    check("paired device connects directly", d.state() !== "PAIRING_REQ" && d.written.length === 1);
+
+    d = await startSession(store);
+    const impostor = await deviceReply(d.hostHex, attacker);
+    await d.line(impostor.line);
+    check("different identity is not trusted", d.state() === "PAIRING_REQ" && d.written.length === 0 && store.pinnedDevice === device.identity);
+    check("identity change is announced", d.elements.pairingMessage.innerText.startsWith("WARNING"));
 }
 
 const popup = { id: ID, url: BASE + "popup.html" };
@@ -123,6 +237,8 @@ async function main() {
     c = loadContent("https://bank.example/login");
     c.deliver(fill, { id: "other" });
     check("content script refuses another sender", c.field.value === "");
+
+    await tunnelTests();
 
     console.log(`${passed} checks passed, ${failed} failed`);
     process.exit(failed ? 1 : 0);

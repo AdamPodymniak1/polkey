@@ -1,0 +1,10 @@
+{
+  "lib/ML-DSA44": "09017e064259c90f29b735a76c72c28f4e46e0fa19d47ece0baf91fede24bdd8",
+  "lib/ML-DSA65": "74d8bc9a94b7e9217fa6b8df1b8ce075b629a8e6375cb8ecec9e297921667d43",
+  "lib/ML-DSA87": "6aeaf60553e1d26a3922501cb416f8e6c89347e02fbbff6ce20af367e96491b7",
+  "lib/commons": "b9997da804def30255eb96dbae00a97269a33211fee56bbe75e149f1ae13c8a9",
+  "libdeps/Adafruit Fingerprint Sensor Library": "c0da0bfcc47720fd683b03c3f2440a71ecc980db46732a32e0e451599b27abbb",
+  "libdeps/ArduinoJson": "dc57c15bd6e7d05fff6e2484fe1a504f583533116951743e20e327dcf546be0a",
+  "libdeps/Crypto": "9c75db2a4ec524a27a9e55e27d96195b307a490c0ba2d2c45ae08e582ddcf6fa",
+  "libdeps/U8g2": "e6b86392fee2cece93a00a02697f0e882033f1e028031bf625b980b342427da6"
+}

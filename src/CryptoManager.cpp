@@ -14,6 +14,8 @@
 #include "mbedtls/platform_util.h"
 #include "StorageManager.h"
 #include "Base32.h"
+#include "PasswordGenerator.h"
+#include "DisplayManager.h"
 #include <Ed25519.h>
 #include <nvs_flash.h>
 #include <nvs.h>
@@ -32,9 +34,20 @@
 #define FI_MAGIC_FAILED 0xDEADBEEF
 
 bool encryptionActive = false;
-byte aesKey[32] = {0};
+SemaphoreHandle_t terminalMutex = NULL;
+
+static const char TUNNEL_LABEL[] = "polkey-tunnel-v2";
+static uint8_t tunnelTxKey[32] = {0};
+static uint8_t tunnelRxKey[32] = {0};
+static uint64_t tunnelTxCounter = 0;
+static uint64_t tunnelRxCounter = 0;
+static bool tunnelRxStarted = false;
 
 SecureTerminal Terminal;
+
+static void showPairingCode(const String &code) {
+  showDisplayMessage(2, "PAIRING CODE", code, 0);
+}
 
 static int hw_rng_callback(void *p_rng, unsigned char *output, size_t output_len) {
   (void)p_rng;
@@ -71,15 +84,25 @@ String toHex(const byte *data, size_t len) {
 void initCrypto() {
   Serial.println("[SYS] CRYPTO_INIT");
   init_aes_nonce_subsystem();
-  esp_fill_random(aesKey, sizeof(aesKey));
+  if (terminalMutex == NULL) terminalMutex = xSemaphoreCreateMutex();
+  closeTunnel();
+}
+
+void closeTunnel() {
   encryptionActive = false;
+  mbedtls_platform_zeroize(tunnelTxKey, sizeof(tunnelTxKey));
+  mbedtls_platform_zeroize(tunnelRxKey, sizeof(tunnelRxKey));
+  tunnelTxCounter = 0;
+  tunnelRxCounter = 0;
+  tunnelRxStarted = false;
 }
 
 String encryptMsg(const String &plainText) {
   if (!encryptionActive) return plainText;
 
-  byte iv[12];
-  generate_aes_gcm_nonce(iv);
+  byte iv[12] = {0};
+  uint64_t counter = tunnelTxCounter++;
+  for (int i = 0; i < 8; i++) iv[11 - i] = (byte)(counter >> (8 * i));
 
   size_t len = plainText.length();
   byte *cipher = (byte *)malloc(len);
@@ -89,7 +112,7 @@ String encryptMsg(const String &plainText) {
 
   mbedtls_gcm_context gcm;
   mbedtls_gcm_init(&gcm);
-  mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, aesKey, 256);
+  mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, tunnelTxKey, 256);
 
   mbedtls_gcm_crypt_and_tag(
       &gcm, MBEDTLS_GCM_ENCRYPT, len,
@@ -104,6 +127,7 @@ String encryptMsg(const String &plainText) {
 }
 
 String decryptMsg(const String &payload) {
+  if (!encryptionActive) return "";
   int c1 = payload.indexOf(':');
   int c2 = payload.indexOf(':', c1 + 1);
   if (c1 == -1 || c2 == -1) return "";
@@ -118,6 +142,9 @@ String decryptMsg(const String &payload) {
 
   byte iv[12];
   fromHex(ivHex, iv, sizeof(iv));
+  uint64_t counter = 0;
+  for (int i = 4; i < 12; i++) counter = (counter << 8) | iv[i];
+  if (iv[0] || iv[1] || iv[2] || iv[3] || (tunnelRxStarted && counter <= tunnelRxCounter)) return "";
 
   byte *full = (byte *)malloc(dataLen);
   if (!full) return "";
@@ -135,7 +162,7 @@ String decryptMsg(const String &payload) {
 
   mbedtls_gcm_context gcm;
   mbedtls_gcm_init(&gcm);
-  mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, aesKey, 256);
+  mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, tunnelRxKey, 256);
 
   int ret = mbedtls_gcm_auth_decrypt(
       &gcm, cipherLen, iv, sizeof(iv),
@@ -149,6 +176,8 @@ String decryptMsg(const String &payload) {
     return "";
   }
 
+  tunnelRxCounter = counter;
+  tunnelRxStarted = true;
   plain[cipherLen] = '\0';
   String out = String((char *)plain);
   free(plain);
@@ -156,89 +185,121 @@ String decryptMsg(const String &payload) {
   return out;
 }
 
-void processHandshake(const String &clientPubHex) {
-  volatile uint32_t fi_state = FI_MAGIC_START;
+static bool loadOrCreateIdentityKey(uint8_t secretOut[32]) {
+  nvs_handle_t h;
+  if (nvs_open("storage", NVS_READWRITE, &h) != ESP_OK) return false;
+  size_t len = 32;
+  bool ok = nvs_get_blob(h, "id_key", secretOut, &len) == ESP_OK && len == 32;
+  if (!ok) {
+    uint8_t publicKey[65];
+    ok = generateKeypairP256(secretOut, publicKey) &&
+         nvs_set_blob(h, "id_key", secretOut, 32) == ESP_OK && nvs_commit(h) == ESP_OK;
+  }
+  nvs_close(h);
+  return ok;
+}
 
+static void deriveDirectionKey(const uint8_t base[32], const char *direction, const uint8_t *transcript, size_t transcriptLen, uint8_t out[32]) {
+  mbedtls_md_context_t ctx;
+  mbedtls_md_init(&ctx);
+  mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
+  mbedtls_md_hmac_starts(&ctx, base, 32);
+  mbedtls_md_hmac_update(&ctx, (const uint8_t *)direction, strlen(direction));
+  mbedtls_md_hmac_update(&ctx, transcript, transcriptLen);
+  mbedtls_md_hmac_finish(&ctx, out);
+  mbedtls_md_free(&ctx);
+}
+
+String tunnelPairingCode(const uint8_t *identityPublic65) {
+  uint8_t digest[32];
+  mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), identityPublic65, 65, digest);
+  String hex = toHex(digest, 4);
+  hex.toUpperCase();
+  return hex.substring(0, 4) + "-" + hex.substring(4);
+}
+
+bool processHandshake(const String &clientPubHex) {
+  closeTunnel();
   if (clientPubHex.length() != 130) {
     Serial.println("[ERR] ECDH_INVALID_KEY_LENGTH");
-    return;
+    return false;
   }
 
-  delay(esp_random() % 15 + 2); 
-
-  /* mbedTLS 3.x keeps the ECDH state private, so drive the EC primitives
-   * directly instead of reaching into mbedtls_ecdh_context members. */
   mbedtls_ecp_group grp;
-  mbedtls_mpi d;
-  mbedtls_mpi z;
-  mbedtls_ecp_point Q;
-  mbedtls_ecp_point Qp;
-  byte clientPubBuf[65] = {0}; 
-  byte sharedSecret[32];
-  uint8_t exportBuf[70];
+  mbedtls_mpi d, z, identity, r, s;
+  mbedtls_ecp_point Q, Qp, identityPoint;
+  uint8_t clientPub[65] = {0};
+  uint8_t devicePub[65] = {0};
+  uint8_t identityPub[65] = {0};
+  uint8_t identitySecret[32] = {0};
+  uint8_t sharedSecret[32] = {0};
+  uint8_t base[32] = {0};
+  uint8_t transcript[sizeof(TUNNEL_LABEL) - 1 + 65 + 65];
+  uint8_t digest[32];
+  uint8_t signature[64];
   size_t exportLen = 0;
+  bool ok = false;
 
   mbedtls_ecp_group_init(&grp);
   mbedtls_mpi_init(&d);
   mbedtls_mpi_init(&z);
+  mbedtls_mpi_init(&identity);
+  mbedtls_mpi_init(&r);
+  mbedtls_mpi_init(&s);
   mbedtls_ecp_point_init(&Q);
   mbedtls_ecp_point_init(&Qp);
+  mbedtls_ecp_point_init(&identityPoint);
 
-  int ret = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1);
-  if (ret != 0) {
-    Serial.println("[ERR] ECDH_GRP_LOAD_FAIL");
-    goto cleanup;
+  do {
+    if (fromHex(clientPubHex, clientPub, sizeof(clientPub)) != 65) break;
+    if (mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) != 0) break;
+    if (mbedtls_ecp_point_read_binary(&grp, &Qp, clientPub, sizeof(clientPub)) != 0) break;
+    if (mbedtls_ecp_check_pubkey(&grp, &Qp) != 0) break;
+    if (mbedtls_ecdh_gen_public(&grp, &d, &Q, hw_rng_callback, NULL) != 0) break;
+    if (mbedtls_ecdh_compute_shared(&grp, &z, &Qp, &d, hw_rng_callback, NULL) != 0) break;
+    if (mbedtls_ecp_point_write_binary(&grp, &Q, MBEDTLS_ECP_PF_UNCOMPRESSED, &exportLen, devicePub, sizeof(devicePub)) != 0) break;
+    if (!loadOrCreateIdentityKey(identitySecret)) break;
+    if (mbedtls_mpi_read_binary(&identity, identitySecret, 32) != 0) break;
+    if (mbedtls_ecp_mul(&grp, &identityPoint, &identity, &grp.G, hw_rng_callback, NULL) != 0) break;
+    if (mbedtls_ecp_point_write_binary(&grp, &identityPoint, MBEDTLS_ECP_PF_UNCOMPRESSED, &exportLen, identityPub, sizeof(identityPub)) != 0) break;
+
+    memcpy(transcript, TUNNEL_LABEL, sizeof(TUNNEL_LABEL) - 1);
+    memcpy(transcript + sizeof(TUNNEL_LABEL) - 1, clientPub, 65);
+    memcpy(transcript + sizeof(TUNNEL_LABEL) - 1 + 65, devicePub, 65);
+    mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), transcript, sizeof(transcript), digest);
+    if (mbedtls_ecdsa_sign(&grp, &r, &s, &identity, digest, sizeof(digest), hw_rng_callback, NULL) != 0) break;
+    if (mbedtls_mpi_write_binary(&r, signature, 32) != 0) break;
+    if (mbedtls_mpi_write_binary(&s, signature + 32, 32) != 0) break;
+
+    if (mbedtls_mpi_write_binary(&z, sharedSecret, sizeof(sharedSecret)) != 0) break;
+    mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), sharedSecret, sizeof(sharedSecret), base);
+    deriveDirectionKey(base, "h2d", transcript, sizeof(transcript), tunnelRxKey);
+    deriveDirectionKey(base, "d2h", transcript, sizeof(transcript), tunnelTxKey);
+    ok = true;
+  } while (false);
+
+  if (ok) {
+    Serial.println("DH_ACK:" + toHex(devicePub, 65) + ":" + toHex(identityPub, 65) + ":" + toHex(signature, 64));
+    encryptionActive = true;
+  } else {
+    Serial.println("[ERR] ECDH_HANDSHAKE_FAILED");
   }
 
-  ret = mbedtls_ecdh_gen_public(&grp, &d, &Q, hw_rng_callback, NULL);
-  if (ret != 0) {
-    Serial.println("[ERR] ECDH_GEN_PUB_FAIL");
-    goto cleanup;
-  }
-
-  yield(); 
-
-  fromHex(clientPubHex, clientPubBuf, sizeof(clientPubBuf));
-
-  ret = mbedtls_ecp_point_read_binary(&grp, &Qp, clientPubBuf, sizeof(clientPubBuf));
-
-  if (ret != 0) {
-    Serial.println("[ERR] ECDH_PEER_KEY_INVALID");
-    goto cleanup;
-  }
-
-  delay(esp_random() % 10 + 1); 
-
-  ret = mbedtls_ecdh_compute_shared(&grp, &z, &Qp, &d, hw_rng_callback, NULL);
-  if (ret != 0) {
-    Serial.println("[ERR] ECDH_COMPUTE_SHARED_FAIL");
-    goto cleanup;
-  }
-
-  yield(); 
-
-  mbedtls_mpi_write_binary(&z, sharedSecret, sizeof(sharedSecret));
-  mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), sharedSecret, sizeof(sharedSecret), aesKey);
-
-  mbedtls_ecp_point_write_binary(&grp, &Q, MBEDTLS_ECP_PF_UNCOMPRESSED, &exportLen, exportBuf, sizeof(exportBuf));
-
-  if (fi_state != FI_MAGIC_START) {
-    ESP.restart(); 
-  }
-
-  fi_state = FI_MAGIC_PASSED;
-  encryptionActive = true;
-
-  Serial.print("DH_ACK:");
-  Serial.println(toHex(exportBuf, exportLen));
-
-cleanup:
-  memset(sharedSecret, 0, sizeof(sharedSecret));
+  mbedtls_platform_zeroize(identitySecret, sizeof(identitySecret));
+  mbedtls_platform_zeroize(sharedSecret, sizeof(sharedSecret));
+  mbedtls_platform_zeroize(base, sizeof(base));
+  mbedtls_ecp_point_free(&identityPoint);
   mbedtls_ecp_point_free(&Qp);
   mbedtls_ecp_point_free(&Q);
+  mbedtls_mpi_free(&s);
+  mbedtls_mpi_free(&r);
+  mbedtls_mpi_free(&identity);
   mbedtls_mpi_free(&z);
   mbedtls_mpi_free(&d);
   mbedtls_ecp_group_free(&grp);
+
+  if (ok) showPairingCode(tunnelPairingCode(identityPub));
+  return ok;
 }
 
 bool fidoEcdhSharedSecret(const uint8_t devicePriv32[32], const uint8_t peerXY64[64], uint8_t sharedOut32[32]) {
@@ -311,14 +372,12 @@ void hmacSha256Raw(const uint8_t key32[32], const uint8_t *data, size_t len, uin
 
 size_t SecureTerminal::write(uint8_t c) {
   buffer += (char)c;
-  if (buffer.length() > 512) flush();
   return 1;
 }
 
 size_t SecureTerminal::write(const uint8_t *buf, size_t size) {
   for (size_t i = 0; i < size; i++) {
     buffer += (char)buf[i];
-    if (buffer.length() > 512) flush();
   }
   return size;
 }
@@ -335,44 +394,22 @@ void SecureTerminal::flush() {
     Serial.print(out);
 }
 
+static uint32_t hardwareRandomWord() {
+    return esp_random();
+}
+
 String generateRandomPassword(size_t length) {
     if (length < 4) length = 4;
-
-    const char lowerPool[] = "abcdefghijkmnopqrstuvwxyz";
-    const char upperPool[] = "ABCDEFGHIJKLMNPQRSTUVWXYZ";
-    const char numPool[] = "23456789";
-    const char symPool[] = "!@#$%^*()-_=+";
-    const char allPool[] = "abcdefghijkmnopqrstuvwxyzABCDEFGHIJKLMNPQRSTUVWXYZ23456789!@#$%^*()-_=+";
-
-    uint8_t *randomBytes = (uint8_t *)malloc(length);
-    if (!randomBytes) return "";
-
-    esp_fill_random(randomBytes, length);
-
-    String password = "";
-    password.reserve(length);
-
-    password += lowerPool[randomBytes[0] % (sizeof(lowerPool) - 1)];
-    password += upperPool[randomBytes[1] % (sizeof(upperPool) - 1)];
-    password += numPool[randomBytes[2] % (sizeof(numPool) - 1)];
-    password += symPool[randomBytes[3] % (sizeof(symPool) - 1)];
-
-    for (size_t i = 4; i < length; i++) {
-        password += allPool[randomBytes[i] % (sizeof(allPool) - 1)];
-    }
-
-    for (size_t i = 0; i < length; i++) {
-        size_t j = randomBytes[i] % length;
-        char temp = password[i];
-        password[i] = password[j];
-        password[j] = temp;
-    }
-
-    free(randomBytes);
+    char *buffer = (char *)calloc(length + 1, 1);
+    if (!buffer) return "";
+    fillRandomPassword(buffer, length, hardwareRandomWord);
+    String password = String(buffer);
+    mbedtls_platform_zeroize(buffer, length);
+    free(buffer);
     return password;
 }
 
-String encryptStoragePayload(const String &plainText, const byte *key256) {
+String encryptStoragePayload(const String &plainText, const byte *key256, const String &aad) {
   byte iv[12];
   generate_aes_gcm_nonce(iv);
 
@@ -389,7 +426,7 @@ String encryptStoragePayload(const String &plainText, const byte *key256) {
 
   mbedtls_gcm_crypt_and_tag(
       &gcm, MBEDTLS_GCM_ENCRYPT, len,
-      iv, sizeof(iv), NULL, 0,
+      iv, sizeof(iv), (const byte *)aad.c_str(), aad.length(),
       (const byte *)plainText.c_str(), cipher, sizeof(tag), tag);
 
   mbedtls_gcm_free(&gcm);
@@ -399,7 +436,7 @@ String encryptStoragePayload(const String &plainText, const byte *key256) {
   return result;
 }
 
-String decryptStoragePayload(const String &payload, const byte *key256) {
+String decryptStoragePayload(const String &payload, const byte *key256, const String &aad) {
   int c1 = payload.indexOf(':');
   int c2 = payload.indexOf(':', c1 + 1);
   if (c1 == -1 || c2 == -1) return "";
@@ -435,7 +472,7 @@ String decryptStoragePayload(const String &payload, const byte *key256) {
 
   int ret = mbedtls_gcm_auth_decrypt(
       &gcm, cipherLen, iv, sizeof(iv),
-      NULL, 0, tag, 16, cipher, plain);
+      (const byte *)aad.c_str(), aad.length(), tag, 16, cipher, plain);
 
   mbedtls_gcm_free(&gcm);
   free(cipher);

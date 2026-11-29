@@ -13,6 +13,9 @@ PinChangeResult changePinFromHash(const uint8_t oldPinHash16[16], const String &
 bool pinMatchesForcedChange(const uint8_t oldPinHash16[16], const String &newPin);
 
 bool initStorage();
+void startCredentialSignCount(const String &credentialIdHex);
+uint32_t nextCredentialSignCount(const String &credentialIdHex, uint32_t highWater);
+bool isStorageTampered();
 String hashPin(const String &pin);
 bool isPinSet();
 bool createPin(const String &pin);
@@ -66,11 +69,10 @@ std::vector<String> findAllCredentialsByRp(const String &rpId);
 std::vector<String> getAllStoredCredentialIds();
 std::vector<String> getAllStoredRpIds();
 bool deletePasskeyRecord(const String &credentialIdHex);
-bool wrapStatelessCredential(const String &rpId, const uint8_t *userId, size_t userIdLen, const String &userName, const String &privateKeyHex, int algId, uint8_t *outCredId, size_t outCapacity, size_t &outCredIdLen);
-bool unwrapStatelessCredentialByHash(const uint8_t *credId, size_t credIdLen, const uint8_t rpIdHash[32], String &outUserIdHex, String &outUserName, String &outPrivateKeyHex, int &outAlgId);
-bool unwrapStatelessCredential(const uint8_t *credId, size_t credIdLen, const String &rpId, String &outUserIdHex, String &outUserName, String &outPrivateKeyHex, int &outAlgId);
+bool wrapStatelessCredential(const String &rpId, const uint8_t *userId, size_t userIdLen, const String &userName, const String &privateKeyHex, int algId, uint8_t *outCredId, size_t outCapacity, size_t &outCredIdLen, int credProtect = 1);
+bool unwrapStatelessCredentialByHash(const uint8_t *credId, size_t credIdLen, const uint8_t rpIdHash[32], String &outUserIdHex, String &outUserName, String &outPrivateKeyHex, int &outAlgId, int *outCredProtect = nullptr);
+bool unwrapStatelessCredential(const uint8_t *credId, size_t credIdLen, const String &rpId, String &outUserIdHex, String &outUserName, String &outPrivateKeyHex, int &outAlgId, int *outCredProtect = nullptr);
 void rotateStatelessMasterSecret();
-static void getStatelessMasterSecret(uint8_t secretOut[32]);
 void rotateStatelessMasterSecret();
 
 bool getForcePinChange();

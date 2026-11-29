@@ -1,6 +1,16 @@
 #ifndef FEATURE_CONFIG_H
 #define FEATURE_CONFIG_H
 
+#if (defined(FIDO_TEST_AUTO_UP) || defined(ALLOW_ATTESTATION_PROVISIONING_CMD) || defined(FIDO_DEBUG_CDC)) && !defined(POLKEY_NONRELEASE_BUILD)
+#error "Test, provisioning and debug flags are only allowed in the *-test, *-bench and *-debug environments"
+#endif
+
+#ifdef FIDO_TEST_AUTO_UP
+#define BUILD_BANNER "TEST"
+#elif defined(POLKEY_NONRELEASE_BUILD)
+#define BUILD_BANNER "DEV"
+#endif
+
 #ifndef FEATURE_OLED
 #define FEATURE_OLED 1
 #endif

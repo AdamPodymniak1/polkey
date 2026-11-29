@@ -13,6 +13,8 @@
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
 #include "bootloader_random.h"
+#include "TouchControl.h"
+#include "PinThrottle.h"
 #include "esp_flash.h"
 #include "USB.h"
 #include "USBCDC.h"
@@ -37,29 +39,162 @@ static void startFidoTask() {
     xTaskCreatePinnedToCore(fidoTask, "FidoTask", 32768, NULL, 2, &fidoTaskHandle, 0);
 }
 
+static const unsigned long SESSION_IDLE_MS = 300000UL;
+static unsigned long sessionActivityMs = 0;
+static volatile bool serialPortClosed = false;
+
+static void onSerialPortEvent(void *arg, esp_event_base_t base, int32_t id, void *eventData) {
+    arduino_usb_cdc_event_data_t *data = (arduino_usb_cdc_event_data_t *)eventData;
+    if (id == ARDUINO_USB_CDC_DISCONNECTED_EVENT) {
+        serialPortClosed = true;
+    } else if (id == ARDUINO_USB_CDC_LINE_STATE_EVENT && data != NULL && !data->line_state.dtr) {
+        serialPortClosed = true;
+    }
+}
+
+static const size_t MAX_SERIAL_LINE = 12000;
+static String serialLine;
+static bool serialLineOverflow = false;
+static unsigned long serialLineLastByteMs = 0;
+static const unsigned long SERIAL_LINE_IDLE_MS = 2000;
+
+static void discardSerialLine() {
+    serialLine = "";
+    serialLineOverflow = false;
+}
+
+static bool readSerialLine(String &lineOut) {
+    if (!Serial.available() && millis() - serialLineLastByteMs > SERIAL_LINE_IDLE_MS) discardSerialLine();
+    while (Serial.available()) {
+        int next = Serial.read();
+        if (next < 0) break;
+        serialLineLastByteMs = millis();
+        if (next == '\n') {
+            bool complete = !serialLineOverflow;
+            if (complete) lineOut = serialLine;
+            serialLine = "";
+            serialLineOverflow = false;
+            if (complete) return true;
+            continue;
+        }
+        if (serialLineOverflow) continue;
+        if (serialLine.length() >= MAX_SERIAL_LINE) {
+            serialLineOverflow = true;
+            serialLine = "";
+            continue;
+        }
+        serialLine += (char)next;
+    }
+    return false;
+}
+
+static void endSerialSession(bool dropTunnel) {
+    cancelPendingRelease();
+    backupImportAbort();
+    authenticated = false;
+    clearStorageKey();
+    currentCommandState = STATE_READY;
+    if (dropTunnel) {
+        discardSerialLine();
+        closeTunnel();
+    }
+}
+
+enum SerialTouchMode { SERIAL_TOUCH_MATCH, SERIAL_TOUCH_PRESENCE };
+
+static bool confirmSerialTouch(const char *operation, const String &detail, SerialTouchMode mode) {
+    if (!touchBeginSerial()) {
+        CommsManager::sendError("AUTH", "TOUCH_BUSY");
+        return false;
+    }
+    JsonDocument data;
+    data["operation"] = operation;
+    CommsManager::sendEvent("AUTH", "TOUCH_REQUIRED", &data);
+    showDisplayMessage(2, operation, detail.length() > 0 ? detail : String(UI_PROMPT_TOUCH), 0);
+    setFingerprintLed(true);
+
+    const char *failure = NULL;
+    while (true) {
+        TouchSerialState state = touchSerialState();
+        if (state != TOUCH_SERIAL_ACTIVE || serialPortClosed) {
+            failure = (state == TOUCH_SERIAL_EXPIRED) ? "TOUCH_TIMEOUT" : "TOUCH_CANCELLED";
+            break;
+        }
+        int failuresBefore = getFailedUvAttempts();
+        bool touched = (mode == SERIAL_TOUCH_PRESENCE) ? fidoDetectPresence() : fidoVerifyFingerprint(true);
+        if (touched && touchSerialState() == TOUCH_SERIAL_ACTIVE) break;
+        vTaskDelay((getFailedUvAttempts() > failuresBefore ? 1000 : 50) / portTICK_PERIOD_MS);
+    }
+    touchEndSerial();
+    setFingerprintLed(false);
+    sessionActivityMs = millis();
+
+    if (failure != NULL) {
+        CommsManager::sendError("AUTH", failure);
+        showDisplayMessage(1, failure, "", 0);
+        return false;
+    }
+    CommsManager::sendEvent("AUTH", "TOUCH_ACCEPTED");
+    showDisplayMessage(1, "CONFIRMED", "", 0);
+    return true;
+}
+
+static bool pinAttemptAllowed() {
+    int failures = getFailedPinAttempts();
+    if (!pinAttemptNeedsTouch(failures)) return true;
+    uint32_t waitMs = pinRetryDelayMs(failures);
+    JsonDocument data;
+    data["seconds"] = waitMs / 1000;
+    CommsManager::sendEvent("AUTH", "PIN_DELAY", &data);
+    showDisplayMessage(2, "PIN DELAY", String((unsigned)(waitMs / 1000)) + " s", 0);
+    vTaskDelay(waitMs / portTICK_PERIOD_MS);
+    if (pinAttemptCanWipe(failures)) {
+        return confirmSerialTouch("LAST PIN TRY", "WRONG PIN WIPES", SERIAL_TOUCH_PRESENCE);
+    }
+    return confirmSerialTouch("PIN ATTEMPT", "", SERIAL_TOUCH_PRESENCE);
+}
+
+static void performFactoryReset() {
+    factoryResetSystem();
+    endSerialSession(false);
+    CommsManager::sendEvent("SYS", "FACTORY_RESET_COMPLETE");
+}
+
 void cliTask(void *pvParameters) {
     while (1) {
+        if (serialPortClosed) {
+            serialPortClosed = false;
+            if (authenticated || encryptionActive) {
+                endSerialSession(true);
+                showDisplayMessage(1, "DISCONNECTED", "", 0);
+            }
+        }
+        if (authenticated && currentCommandState == STATE_READY && millis() - sessionActivityMs > SESSION_IDLE_MS) {
+            endSerialSession(false);
+            CommsManager::sendEvent("SECURITY", "SESSION_EXPIRED");
+            showDisplayMessage(1, "SESSION EXPIRED", "", 0);
+        }
         updateFingerprintAsync();
 
-        if (Serial.available()) {
-            String rawInput = Serial.readStringUntil('\n');
+        String rawInput;
+        if (readSerialLine(rawInput)) {
             rawInput.trim();
             String input = rawInput;
 
             if (rawInput.startsWith("DH_INIT:")) {
+                endSerialSession(true);
                 processHandshake(rawInput.substring(8));
-                authenticated = false;
-                currentCommandState = STATE_READY;
-                Terminal.flush();
+                serialPortClosed = false;
                 continue;
             }
 
-            if (rawInput.startsWith("ENC:")) {
-                input = decryptMsg(rawInput);
-                if (input == "") continue;
-            } else if (encryptionActive) {
+            if (!rawInput.startsWith("ENC:")) {
+                if (!encryptionActive) CommsManager::sendError("SYS", "TUNNEL_REQUIRED");
                 continue;
             }
+            input = decryptMsg(rawInput);
+            if (input == "") continue;
+            sessionActivityMs = millis();
 
             JsonDocument req;
             DeserializationError err = deserializeJson(req, input);
@@ -71,24 +206,33 @@ void cliTask(void *pvParameters) {
             String cmd = req["cmd"] | "";
 
             if (cmd == "RESTART_SYSTEM") {
-                authenticated = false;
-                clearStorageKey();
-                currentCommandState = STATE_READY;
-                showDisplayMessage(1, "AWAITING AUTH", "", 0);
+                endSerialSession(false);
+                if (isStorageTampered()) {
+                    showDisplayMessage(2, "STORAGE TAMPERED", "RESET REQUIRED", 0, true);
+                } else {
+                    showDisplayMessage(1, "AWAITING AUTH", "", 0);
+                }
                 
                 JsonDocument data;
                 data["pin_set"] = isPinSet();
+                data["storage_tampered"] = isStorageTampered();
                 CommsManager::sendEvent("SYS", "BOOT", &data);
                 continue;
             }
 
             if (cmd == "DISCONNECT") {
-                authenticated = false;
-                encryptionActive = false;
-                clearStorageKey();
-                currentCommandState = STATE_READY;
-                showDisplayMessage(1, "DISCONNECTED", "", 0);
                 CommsManager::sendEvent("SYS", "DISCONNECTED");
+                endSerialSession(true);
+                showDisplayMessage(1, "DISCONNECTED", "", 0);
+                continue;
+            }
+
+            if (isStorageTampered()) {
+                if (cmd == "FACTORY_RESET") {
+                    if (confirmSerialTouch("FACTORY RESET", "", SERIAL_TOUCH_MATCH)) performFactoryReset();
+                } else {
+                    CommsManager::sendError("SYS", "STORAGE_TAMPERED");
+                }
                 continue;
             }
 
@@ -108,8 +252,10 @@ void cliTask(void *pvParameters) {
             if (!authenticated) {
                 if (cmd == "VERIFY_PIN" || cmd == "verify_pin") {
                     String pinInput = req["pin"] | "";
+                    if (!pinAttemptAllowed()) continue;
                     if (verifyPin(pinInput)) {
                         authenticated = true;
+                        sessionActivityMs = millis();
                         deriveStorageKey(pinInput);
                         upgradeVaultKdf(pinInput);
                         showDisplayMessage(1, "ACCESS GRANTED", "", 0);
@@ -195,8 +341,13 @@ void cliTask(void *pvParameters) {
                 String pw = getPasswordFromStorage(website, login);
                 
                 if (pw.length() > 0) {
+                    if (!touchBeginSerial()) {
+                        secureWipe(pw);
+                        CommsManager::sendError("AUTH", "TOUCH_BUSY");
+                        continue;
+                    }
                     pendingPasswordToTransmit = pw;
-                    showDisplayMessage(2, "GETTING:", website, 0);
+                    showDisplayMessage(2, "GET PASS", website, 0);
                     currentCommandState = STATE_AWAITING_FINGERPRINT; 
                     setFingerprintLed(true);
                     CommsManager::sendEvent("PASS", "AWAITING_HARDWARE_APPROVAL");
@@ -215,6 +366,11 @@ void cliTask(void *pvParameters) {
 
                 String pw = getPasswordFromStorage(website, login);
                 if (pw.length() > 0) {
+                    if (!touchBeginSerial()) {
+                        secureWipe(pw);
+                        CommsManager::sendError("AUTH", "TOUCH_BUSY");
+                        continue;
+                    }
                     pendingPasswordToTransmit = pw;
                     pendingWebsite = website;
                     pendingLogin = login;
@@ -229,10 +385,14 @@ void cliTask(void *pvParameters) {
             else if (cmd == "DELETE_PASS" || cmd == "delete") {
                 String website = req["site"] | req["website"] | "";
                 String login = req["login"] | "";
-                if (deletePassword(website, login)) {
-                    CommsManager::sendEvent("PASS", "DELETED");
-                } else {
+                if (!isPasswordExists(website, login)) {
                     CommsManager::sendError("PASS", "NOT_FOUND");
+                } else if (confirmSerialTouch("DELETE PASS", website, SERIAL_TOUCH_MATCH)) {
+                    if (deletePassword(website, login)) {
+                        CommsManager::sendEvent("PASS", "DELETED");
+                    } else {
+                        CommsManager::sendError("PASS", "NOT_FOUND");
+                    }
                 }
             }
             else if (cmd == "LIST_PASS" || cmd == "list") {
@@ -242,7 +402,12 @@ void cliTask(void *pvParameters) {
                 String name = req["name"] | "";
                 String secret = req["secret"] | "";
                 if (name != "" && secret != "") {
+                    if (getTotpSecret(name).length() > 0 && !confirmSerialTouch("REPLACE TOTP", name, SERIAL_TOUCH_MATCH)) {
+                        secureWipe(secret);
+                        continue;
+                    }
                     saveTotpSecret(name, secret);
+                    secureWipe(secret);
                 } else {
                     CommsManager::sendError("TOTP", "MISSING_ARGS");
                 }
@@ -253,10 +418,14 @@ void cliTask(void *pvParameters) {
             }
             else if (cmd == "DELETE_TOTP") {
                 String name = req["name"] | "";
-                if (deleteTotpSecret(name)) {
-                    CommsManager::sendEvent("TOTP", "DELETED");
-                } else {
+                if (getTotpSecret(name).length() == 0) {
                     CommsManager::sendError("TOTP", "NOT_FOUND");
+                } else if (confirmSerialTouch("DELETE TOTP", name, SERIAL_TOUCH_MATCH)) {
+                    if (deleteTotpSecret(name)) {
+                        CommsManager::sendEvent("TOTP", "DELETED");
+                    } else {
+                        CommsManager::sendError("TOTP", "NOT_FOUND");
+                    }
                 }
             }
 #endif
@@ -265,6 +434,7 @@ void cliTask(void *pvParameters) {
             }
             else if (cmd == "DELETE_FIDO") {
                 String site = req["site"] | req["rpId"] | "";
+                if (!confirmSerialTouch("DELETE PASSKEY", site, SERIAL_TOUCH_MATCH)) continue;
                 if (deleteFidoWebsite(site)) {
                     CommsManager::sendEvent("FIDO2", "DELETED");
                 } else {
@@ -285,7 +455,7 @@ void cliTask(void *pvParameters) {
                 showStorageInfo();
             }
             else if (cmd == "PURGE_STORAGE") {
-                clearAllStoredPasswords();
+                if (confirmSerialTouch("PURGE VAULT", "", SERIAL_TOUCH_MATCH)) clearAllStoredPasswords();
             }
             else if (cmd == "RUN_DIAGNOSTICS") {
                 int passed = runFullSystemDiagnostics();
@@ -322,6 +492,12 @@ void cliTask(void *pvParameters) {
                     continue;
                 }
 
+                if (!touchBeginSerial()) {
+                    secureWipe(pass);
+                    CommsManager::sendError("AUTH", "TOUCH_BUSY");
+                    continue;
+                }
+
                 pendingWebsite = website;
                 pendingLogin = login;
                 pendingPasswordToSave = pass;
@@ -334,6 +510,7 @@ void cliTask(void *pvParameters) {
 #endif
 #if HAS_FINGERPRINT
             else if (cmd == "ENROLL_FINGER") {
+                if (getEnrolledFingerprintCount() > 0 && !confirmSerialTouch("ADD FINGER", "", SERIAL_TOUCH_MATCH)) continue;
                 String err;
                 if (enrollFingerprint(err)) {
                     CommsManager::sendEvent("AUTH", "FINGERPRINT_ENROLLED");
@@ -360,6 +537,10 @@ void cliTask(void *pvParameters) {
                 String passphrase = req["passphrase"] | "";
                 String err;
 
+                if (!confirmSerialTouch("EXPORT VAULT", "", SERIAL_TOUCH_MATCH)) {
+                    secureWipe(passphrase);
+                    continue;
+                }
                 showDisplayMessage(1, "EXPORTING...", "", 0);
                 if (!backupExport(passphrase, err)) {
                     CommsManager::sendError("BACKUP", "EXPORT_FAILED", err);
@@ -391,6 +572,11 @@ void cliTask(void *pvParameters) {
                 bool overwrite = req["overwrite"] | false;
                 String err;
 
+                if (!confirmSerialTouch("IMPORT BACKUP", "", SERIAL_TOUCH_MATCH)) {
+                    secureWipe(passphrase);
+                    backupImportAbort();
+                    continue;
+                }
                 showDisplayMessage(1, "RESTORING...", "", 0);
                 if (!backupImportCommit(passphrase, overwrite, err)) {
                     CommsManager::sendError("BACKUP", "IMPORT_FAILED", err);
@@ -403,11 +589,7 @@ void cliTask(void *pvParameters) {
                 CommsManager::sendEvent("BACKUP", "IMPORT_ABORTED");
             }
             else if (cmd == "FACTORY_RESET") {
-                factoryResetSystem();
-                clearStorageKey();
-                authenticated = false;
-                currentCommandState = STATE_READY;
-                CommsManager::sendEvent("SYS", "FACTORY_RESET_COMPLETE");
+                if (confirmSerialTouch("FACTORY RESET", "", SERIAL_TOUCH_MATCH)) performFactoryReset();
             }
             else if (cmd == "UPDATE_PIN" || cmd == "update_pin") {
                 String currentPin = req["current_pin"] | "";
@@ -418,11 +600,14 @@ void cliTask(void *pvParameters) {
                     continue;
                 }
 
+                if (!pinAttemptAllowed()) continue;
                 if (verifyPin(currentPin)) {
                     if (newPin.length() < getMinPinLength()) {
                         CommsManager::sendError("AUTH", "PIN_TOO_SHORT");
                     } else if (getForcePinChange() && newPin == currentPin) {
                         CommsManager::sendError("AUTH", "PIN_UNCHANGED");
+                    } else if (!confirmSerialTouch("CHANGE PIN", "", SERIAL_TOUCH_MATCH)) {
+                        continue;
                     } else if (rekeyVaultForNewPin(newPin)) {
                         CommsManager::sendEvent("AUTH", "PIN_UPDATED");
                     } else {
@@ -449,7 +634,9 @@ static void eraseResidualCoreDump() {
 }
 
 void setup() {
+#ifdef POLKEY_DISABLE_BROWNOUT
     WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+#endif
 
     bootloader_random_enable();
     eraseResidualCoreDump();
@@ -466,8 +653,10 @@ void setup() {
 
     showDisplayMessage(1, "BOOTING...", "", 0);
 
-    Serial.setRxBufferSize(4096);
+    Serial.setRxBufferSize(16384);
     Serial.begin(115200);
+    Serial.onEvent(ARDUINO_USB_CDC_LINE_STATE_EVENT, onSerialPortEvent);
+    Serial.onEvent(ARDUINO_USB_CDC_DISCONNECTED_EVENT, onSerialPortEvent);
     FidoHID.begin();
 
     bool provisioned = isBatchAttestationAvailable();
@@ -489,7 +678,9 @@ void setup() {
         return;
     }
     initFingerprintSensor();
-    if (provisioned) {
+    if (isStorageTampered()) {
+        showDisplayMessage(2, "STORAGE TAMPERED", "RESET REQUIRED", 0, true);
+    } else if (provisioned) {
         showDisplayMessage(1, "AWAITING AUTH", "", 0);
     } else {
         showDisplayMessage(2, "PROVISIONING", "REQUIRED", 0, true);
