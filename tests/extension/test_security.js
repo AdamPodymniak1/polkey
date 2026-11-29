@@ -52,6 +52,7 @@ function loadDashboard(tabUrl, store = {}) {
     };
     vm.createContext(context);
     vm.runInContext(read("security.js"), context);
+    vm.runInContext(read("bluetooth.js"), context);
     vm.runInContext(read("dashboard.js"), context);
     vm.runInContext("var originalSendSecure = sendSecure; isConnected = true; authState = 'READY'; sendSecure = async (p) => { sent.push(p); };", context);
     const deliver = (message, sender) => {
@@ -168,6 +169,116 @@ async function tunnelTests() {
     check("identity change is announced", d.elements.pairingMessage.innerText.startsWith("WARNING"));
 }
 
+function fakeBluetooth() {
+    const handlers = {};
+    const fake = { written: [], failures: 0, disconnects: 0, filters: null, subscribed: false, notify: null };
+    const input = {
+        async writeValueWithResponse(chunk) {
+            if (fake.failures > 0) { fake.failures--; throw new Error("busy"); }
+            fake.written.push(Buffer.from(chunk));
+        }
+    };
+    const output = {
+        addEventListener: (name, f) => { fake.notify = (text) => f({ target: { value: Buffer.from(text) } }); },
+        startNotifications: async () => { fake.subscribed = true; }
+    };
+    const gatt = {
+        connected: false,
+        async connect() {
+            this.connected = true;
+            return { getPrimaryService: async () => ({ getCharacteristic: async (uuid) => (uuid.startsWith("1f58e6d9") ? input : output) }) };
+        },
+        disconnect() { this.connected = false; fake.disconnects++; if (handlers.lost) handlers.lost(); }
+    };
+    fake.drop = () => { gatt.connected = false; handlers.lost(); };
+    fake.api = {
+        requestDevice: async (options) => {
+            fake.filters = options.filters;
+            return { gatt, addEventListener: (name, f) => { handlers.lost = f; } };
+        }
+    };
+    return fake;
+}
+
+async function startBluetooth(store) {
+    const d = loadDashboard("https://bank.example/", store);
+    const fake = fakeBluetooth();
+    let windowClosed = false;
+    d.context.navigator.bluetooth = fake.api;
+    d.context.window.close = () => { windowClosed = true; };
+    vm.runInContext("sendSecure = originalSendSecure; isConnected = false; authState = 'UNKNOWN';", d.context);
+    await vm.runInContext("connectBluetooth()", d.context);
+    d.fake = fake;
+    d.windowClosed = () => windowClosed;
+    d.settle = async () => { await new Promise((r) => setTimeout(r, 30)); await vm.runInContext("sendQueue", d.context); };
+    d.value = (expression) => vm.runInContext(expression, d.context);
+    d.sentText = () => Buffer.concat(fake.written).toString();
+    return d;
+}
+
+async function bluetoothTests() {
+    const context = { TextDecoder, TextEncoder, console };
+    vm.createContext(context);
+    vm.runInContext(read("bluetooth.js"), context);
+    const lines = [];
+    context.collect = (line) => lines.push(line);
+    const feed = vm.runInContext("PolkeyBluetooth.lineReader(collect)", context);
+    const data = Buffer.from("pierwsza\r\nzażółć\n\nostatnia\n");
+    for (const byte of data) await feed(Buffer.from([byte]));
+    check("bluetooth lines survive single byte fragments", lines.join("|") === "pierwsza|zażółć|ostatnia");
+    lines.length = 0;
+    vm.runInContext("PolkeyBluetooth.MAX_LINE = 8", context);
+    const bounded = vm.runInContext("PolkeyBluetooth.lineReader(collect)", context);
+    await bounded(Buffer.from("1234567890"));
+    await bounded(Buffer.from("abc\nok\n"));
+    check("oversized bluetooth line is dropped", lines.join("|") === "ok");
+
+    const identity = await newIdentity();
+    const store = {};
+    let d = await startBluetooth(store);
+    check("bluetooth asks for the management service", d.fake.filters[0].services[0] === "1f58e6d8-7ced-4bae-9a84-469113d44da4");
+    check("bluetooth subscribes before the handshake", d.fake.subscribed && d.sentText().startsWith("DH_INIT:"));
+    check("handshake fits the write limit", d.fake.written.every((c) => c.length <= 180));
+    const device = await deviceReply(d.sentText().trim().slice("DH_INIT:".length), identity);
+    d.fake.written.length = 0;
+    d.fake.notify(device.line.slice(0, 50));
+    d.fake.notify(device.line.slice(50) + "\n");
+    await d.settle();
+    check("bluetooth pairing is still required", d.value("authState") === "PAIRING_REQ" && d.fake.written.length === 0);
+    d.fake.failures = 2;
+    await d.value("confirmPairing()");
+    await new Promise((r) => setTimeout(r, 500));
+    await d.settle();
+    let opened = await device.open(d.sentText());
+    check("refused writes are retried without duplicates", opened.message.cmd === "RESTART_SYSTEM" && opened.counter === 0);
+    d.fake.notify((await device.seal(0, { type: "event", module: "SECURITY", event: "PIN_OK" })) + "\n");
+    await d.settle();
+    check("bluetooth events are processed", d.value("authState") === "READY");
+    d.fake.written.length = 0;
+    await d.value("sendSecure({ cmd: 'BACKUP_IMPORT_CHUNK', data: 'ab'.repeat(1024) })");
+    opened = await device.open(d.sentText());
+    check("long commands are split and rejoin", d.fake.written.length > 20 && d.fake.written.every((c) => c.length <= 180) && opened.message.data.length === 2048);
+    let reply;
+    d.deliver({ target: "dashboard", type: "PING" }, popup);
+    reply = d.deliver({ target: "dashboard", type: "PING" }, popup);
+    check("popup learns the transport", reply.transport === "bluetooth" && reply.connected);
+    d.fake.drop();
+    await new Promise((r) => setTimeout(r, 300));
+    check("lost bluetooth link locks without closing the tab", d.value("authState") === "UNKNOWN" && d.value("tunnel") === null && !d.windowClosed());
+
+    d = await startBluetooth(store);
+    d.fake.notify('{"type":"error","module":"SYS","error_code":"SESSION_BUSY"}\n');
+    await new Promise((r) => setTimeout(r, 300));
+    check("busy device ends the bluetooth session", d.value("link") === null && d.fake.disconnects === 1 && !d.windowClosed());
+
+    d = await startBluetooth(store);
+    d.fake.notify('{"type":"error","module":"SYS","error_code":"TUNNEL_REQUIRED"}\n');
+    await d.settle();
+    check("other plaintext errors are ignored", d.value("link") !== null);
+    await d.value("disconnect(false)");
+    check("manual disconnect closes the link", d.fake.disconnects === 1 && d.value("link") === null);
+}
+
 const popup = { id: ID, url: BASE + "popup.html" };
 const page = (url, extra = {}) => ({ id: ID, url, frameId: 0, tab: { id: 7, url }, ...extra });
 
@@ -239,6 +350,7 @@ async function main() {
     check("content script refuses another sender", c.field.value === "");
 
     await tunnelTests();
+    await bluetoothTests();
 
     console.log(`${passed} checks passed, ${failed} failed`);
     process.exit(failed ? 1 : 0);

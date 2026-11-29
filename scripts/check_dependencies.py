@@ -3,7 +3,7 @@ import json
 import os
 import sys
 
-VENDORED = ["lib/ML-DSA44", "lib/ML-DSA65", "lib/ML-DSA87", "lib/commons"]
+VENDORED = ["lib/mldsa-native"]
 IGNORED = {".piopm", ".git", ".github", "__pycache__", ".DS_Store"}
 
 

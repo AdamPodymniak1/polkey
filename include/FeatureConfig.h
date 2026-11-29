@@ -15,6 +15,10 @@
 #define FEATURE_OLED 1
 #endif
 
+#ifndef FEATURE_BLE
+#define FEATURE_BLE 1
+#endif
+
 #ifndef FEATURE_PASSWORD_MANAGER
 #define FEATURE_PASSWORD_MANAGER 1
 #endif
@@ -36,6 +40,18 @@
 
 #ifndef AUTH_BUTTON_PIN
 #define AUTH_BUTTON_PIN 8
+#endif
+
+#ifndef BLE_BUTTON_PIN
+#define BLE_BUTTON_PIN 15
+#endif
+
+#if FEATURE_BLE && AUTH_BUTTON_ONLY && BLE_BUTTON_PIN == AUTH_BUTTON_PIN
+#error "BLE_BUTTON_PIN and AUTH_BUTTON_PIN must differ"
+#endif
+
+#if FEATURE_BLE && (BLE_BUTTON_PIN == 4 || BLE_BUTTON_PIN == 16 || BLE_BUTTON_PIN == 17) && HAS_FINGERPRINT
+#error "BLE_BUTTON_PIN collides with the fingerprint sensor"
 #endif
 
 #if AUTH_BUTTON_ONLY

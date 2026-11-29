@@ -1,0 +1,10 @@
+{
+  "name": "mldsa-native",
+  "version": "2.1.0",
+  "description": "ML-DSA (FIPS 204) from pq-code-package/mldsa-native, tag v2.1.0, built in reduced-RAM mode",
+  "license": "Apache-2.0 OR ISC OR MIT",
+  "build": {
+    "srcDir": "build",
+    "includeDir": "mldsa"
+  }
+}

@@ -9,6 +9,10 @@
 #include "CtapValidate.h"
 #include "PinTokens.h"
 #include "TouchControl.h"
+#include "FidoTransport.h"
+#include "BleFido.h"
+#include "CtapBle.h"
+#include "CryptoWorker.h"
 #include <algorithm>
 #include "esp_mac.h"
 
@@ -47,10 +51,23 @@ static bool consumeUvPresence(uint32_t channel, PinTokenKind kind) {
     return millis() - uvPresenceGrantedAt < UV_PRESENCE_WINDOW_MS;
 }
 
+static FidoTransportId currentTransport = FIDO_TRANSPORT_USB;
+static bool interruptedByConflict = false;
+static uint32_t bleRequestGeneration = 0;
+
+static String operationLabel(const char *operation) {
+    return currentTransport == FIDO_TRANSPORT_BLE ? String("BLE ") + operation : String(operation);
+}
+
 class FidoTouchGuard {
 public:
     explicit FidoTouchGuard(bool needed = true) {
         if (!needed) return;
+        if (fidoTransportConflicted(currentTransport)) {
+            refused = true;
+            showDisplayMessage(2, "CONFLICT", "CANCELLED", 0);
+            return;
+        }
         held = touchBeginFido();
         refused = !held;
         if (refused) showDisplayMessage(2, "CONFLICT", "CANCELLED", 0);
@@ -117,6 +134,15 @@ static std::vector<String> enumRpList;
 static size_t enumRpIdx = 0;
 static bool enumRpActive = false;
 static bool enumCredActive = false;
+static uint32_t enumChannel = 0;
+static unsigned long enumStartedMs = 0;
+static const unsigned long ENUMERATION_WINDOW_MS = 30000UL;
+static uint32_t largeBlobChannel = 0;
+static unsigned long largeBlobLastMs = 0;
+
+static bool enumerationUsable(bool activeFlag, uint32_t channel) {
+    return activeFlag && channel == enumChannel && millis() - enumStartedMs <= ENUMERATION_WINDOW_MS;
+}
 static std::vector<String> enumCredList;
 static size_t enumCredIdx = 0;
 static uint8_t sessionPrivateKey[32];
@@ -165,6 +191,7 @@ static PinTokenKind verifyTokenParam(const uint8_t *msg, size_t msgLen, const ui
 }
 
 static void clearNextAssertion();
+static void forgetBleBoundState();
 
 static uint8_t consecutivePinFailures = 0;
 
@@ -418,6 +445,22 @@ uint16_t FIDO2HIDDevice::_onGetDescriptor(uint8_t* dst) {
 }
 
 void FIDO2HIDDevice::sendCtapResponse(uint32_t channel, uint8_t cmd, const uint8_t* data, uint16_t len) {
+    static const uint8_t conflictStatus = CTAP2_ERR_TOUCH_CONFLICT;
+    if (interruptedByConflict && cmd == CTAPHID_CBOR && len == 1 && data != nullptr && data[0] == 0x2D) {
+        data = &conflictStatus;
+    }
+    if (channel == FIDO_BLE_CHANNEL) {
+        if (cmd == CTAPHID_KEEPALIVE) {
+            bleSetKeepaliveStatus(len > 0 ? data[0] : FIDO_BLE_STATUS_PROCESSING);
+        } else if (cmd == CTAPHID_CBOR || cmd == CTAPHID_MSG) {
+            bleSendResponse(bleRequestGeneration, FIDO_BLE_CMD_MSG, data, len);
+        } else if (cmd == CTAPHID_PING) {
+            bleSendResponse(bleRequestGeneration, FIDO_BLE_CMD_PING, data, len);
+        } else if (cmd == CTAPHID_ERROR) {
+            bleSendResponse(bleRequestGeneration, FIDO_BLE_CMD_ERROR, data, len);
+        }
+        return;
+    }
     HidSendLock sendLock;
     if (cmd == CTAPHID_CBOR && data != nullptr && len > 0) {
         fidoLogf("TX", "cbor status=0x%02X len=%u", data[0], (unsigned)len);
@@ -543,7 +586,7 @@ void FIDO2HIDDevice::processU2fCommand(uint32_t channel, uint8_t* data, uint16_t
             sendCtapResponse(channel, CTAPHID_MSG, err, 2);
             return;
         }
-        showDisplayMessage(2, "U2F REGISTER", toHex(payload + 32, 6), 0);
+        showDisplayMessage(2, operationLabel("U2F REGISTER"), toHex(payload + 32, 6), 0);
         setFingerprintLed(true);
         bool uvOk = fidoVerifyFingerprint();
         setFingerprintLed(false);
@@ -700,7 +743,7 @@ void FIDO2HIDDevice::processU2fCommand(uint32_t channel, uint8_t* data, uint16_t
             sendCtapResponse(channel, CTAPHID_MSG, err, 2);
             return;
         }
-        showDisplayMessage(2, "U2F SIGN IN", toHex(payload + 32, 6), 0);
+        showDisplayMessage(2, operationLabel("U2F SIGN IN"), toHex(payload + 32, 6), 0);
         if (!fidoVerifyFingerprint()) {
             uint8_t err[] = {0x69, 0x85};
             sendCtapResponse(channel, CTAPHID_MSG, err, 2);
@@ -812,7 +855,7 @@ void FIDO2HIDDevice::processCtapCommand(uint32_t channel, uint8_t cmd, uint8_t* 
         uint32_t newCid;
         if (channel == 0xFFFFFFFF) {
             newCid = esp_random();
-            while (newCid == 0 || newCid == 0xFFFFFFFF) newCid = esp_random();
+            while (newCid == 0 || newCid == 0xFFFFFFFF || newCid == FIDO_BLE_CHANNEL) newCid = esp_random();
         } else {
             newCid = channel;
             if (ctapExpectedLen > 0 && ctapCurrentChannel == channel) {
@@ -981,6 +1024,22 @@ static void writeCosePublicKey(CborEncoder &enc, int algId, const uint8_t *pk, s
     }
 }
 
+static void forgetBleBoundState() {
+    if (nextAssertionChannel == FIDO_BLE_CHANNEL) clearNextAssertion();
+    if (uvPresenceChannel == FIDO_BLE_CHANNEL) uvPresencePending = false;
+    if (enumChannel == FIDO_BLE_CHANNEL) {
+        enumRpActive = false;
+        enumCredActive = false;
+    }
+    if (largeBlobChannel == FIDO_BLE_CHANNEL && largeBlobWriteBuffer) {
+        free(largeBlobWriteBuffer);
+        largeBlobWriteBuffer = nullptr;
+        largeBlobWriteBufferCapacity = 0;
+        largeBlobExpectedTotalLen = 0;
+        largeBlobReceivedLen = 0;
+    }
+}
+
 static void clearNextAssertion() {
     nextAssertionCreds.clear();
     nextAssertionIdx = 0;
@@ -996,12 +1055,11 @@ static void clearNextAssertion() {
 static uint8_t waitForUserTouch(FIDO2HIDDevice &device, uint32_t channel) {
     FidoTouchGuard touchGuard;
     if (touchGuard.isRefused()) return CTAP2_ERR_TOUCH_CONFLICT;
-    showDisplayMessage(2, "SELECT KEY", UI_PROMPT_TOUCH, 0);
+    showDisplayMessage(2, operationLabel("SELECT KEY"), UI_PROMPT_TOUCH, 0);
     unsigned long start = millis();
     unsigned long lastKeepAlive = 0;
     while (millis() - start < 15000) {
-        if (device.hasPendingCommand && device.pendingCmd == CTAPHID_CANCEL && device.pendingChannel == channel) {
-            device.hasPendingCommand = false;
+        if (device.interrupted(channel)) {
             showDisplayMessage(1, "CANCELLED", "", 0);
             return 0x2D;
         }
@@ -1138,7 +1196,12 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         encoder.writeUnsignedInt(8); encoder.writeUnsignedInt(MAX_CREDENTIAL_ID_LEN);
 
         encoder.writeUnsignedInt(9);
-        encoder.writeArrayHeader(1);
+        if (bleRunning()) {
+            encoder.writeArrayHeader(2);
+            encoder.writeTextString("ble");
+        } else {
+            encoder.writeArrayHeader(1);
+        }
         encoder.writeTextString("usb");
 
         encoder.writeUnsignedInt(10);
@@ -1519,13 +1582,12 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
             free(responseBuffer);
             return;
         }
-        if (!biometricVerified) showDisplayMessage(2, "REGISTER", targetRpId, 0);
+        if (!biometricVerified) showDisplayMessage(2, operationLabel("REGISTER"), targetRpId, 0);
         unsigned long authStart = millis();
         unsigned long lastKeepAlive = 0;
 
         while (!biometricVerified && millis() - authStart < 15000) {
-            if (hasPendingCommand && pendingCmd == CTAPHID_CANCEL && pendingChannel == channel) {
-                hasPendingCommand = false;
+            if (interrupted(channel)) {
                 biometricCanceled = true;
                 break;
             }
@@ -1598,18 +1660,18 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
                     bool res;
                 } ctx = {&privateKeyHex, pubKeyData, &pubKeyLen, rsaE, &rsaELen, false, false};
 
-                BaseType_t taskRc = xTaskCreatePinnedToCore([](void* p) {
+                bool taskRc = cryptoJobStart([](void* p) {
                     AsyncRsaKeygen* c = (AsyncRsaKeygen*)p;
                     c->res = generateRsa2048KeyPair(*(c->pk), c->pub, c->pLen, c->e, c->eLen);
                     c->done = true;
-                    vTaskDelete(NULL);
-                }, "RSA_Keygen", 65536, &ctx, 1, NULL, 1);
+                }, &ctx, "RSA_Keygen", CRYPTO_STACK_BYTES);
+                if (!taskRc) ctx.done = true;
 
                 unsigned long lastKeepAlive = millis();
                 unsigned long keygenStart = millis();
                 while (!ctx.done) {
                     if (millis() - lastKeepAlive > 300) {
-                        uint8_t status = 0x02;
+                        uint8_t status = 0x01;
                         sendCtapResponse(channel, CTAPHID_KEEPALIVE, &status, 1);
                         lastKeepAlive = millis();
                     }
@@ -1622,10 +1684,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
             else if (selectedAlgId == -49) pubKeyLen = 1952;
             else if (selectedAlgId == -50) pubKeyLen = 2592;
 
-            size_t privKeyLen = 0;
-            if (selectedAlgId == -48) privKeyLen = 2560;
-            else if (selectedAlgId == -49) privKeyLen = 4032;
-            else if (selectedAlgId == -50) privKeyLen = 4896;
+            const size_t privKeyLen = 32;
 
             pubKeyData = (uint8_t*)malloc(pubKeyLen);
             uint8_t* privKeyData = (uint8_t*)malloc(privKeyLen);
@@ -1635,18 +1694,18 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
                     int alg; uint8_t* priv; uint8_t* pub; volatile bool done; bool res;
                 } ctx = {selectedAlgId, privKeyData, pubKeyData, false, false};
 
-                BaseType_t taskRc = xTaskCreatePinnedToCore([](void* p){
+                bool taskRc = cryptoJobStart([](void* p){
                     AsyncKeygen* c = (AsyncKeygen*)p;
                     c->res = generateMlDsaKeyPair(c->alg, c->priv, c->pub);
                     c->done = true;
-                    vTaskDelete(NULL);
-                }, "PQC_Keygen", 131072, &ctx, 1, NULL, 1);
+                }, &ctx, "PQC_Keygen", cryptoStackBytes(selectedAlgId));
+                if (!taskRc) ctx.done = true;
 
                 unsigned long lastKeepAlive = millis();
                 unsigned long keygenStart = millis();
                 while (!ctx.done) {
                     if (millis() - lastKeepAlive > 300) {
-                        uint8_t status = 0x02;
+                        uint8_t status = 0x01;
                         sendCtapResponse(channel, CTAPHID_KEEPALIVE, &status, 1);
                         lastKeepAlive = millis();
                     }
@@ -1870,18 +1929,18 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
             uint8_t** sig; size_t* sLen; volatile bool done; bool res;
         } sCtx = {attSigAlg, attSigningKeyHex, rawMsg, rawMsgLen, &attestationSig, &attestationSigLen, false, false};
 
-        BaseType_t signTaskRc = xTaskCreatePinnedToCore([](void* p){
+        bool signTaskRc = cryptoJobStart([](void* p){
             AsyncSign* c = (AsyncSign*)p;
             c->res = generateAlgSignature(c->alg, c->pk, c->msg, c->mLen, c->sig, c->sLen);
             c->done = true;
-            vTaskDelete(NULL);
-        }, "PQC_Sign", 131072, &sCtx, 1, NULL, 1);
+        }, &sCtx, "PQC_Sign", cryptoStackBytes(attSigAlg));
+        if (!signTaskRc) sCtx.done = true;
 
         unsigned long lastKeepAliveSig = millis();
         unsigned long signStart = millis();
         while (!sCtx.done) {
             if (millis() - lastKeepAliveSig > 300) {
-                uint8_t status = 0x02;
+                uint8_t status = 0x01;
                 sendCtapResponse(channel, CTAPHID_KEEPALIVE, &status, 1);
                 lastKeepAliveSig = millis();
             }
@@ -2306,15 +2365,14 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
                     free(responseBuffer);
                     return;
                 }
-                showDisplayMessage(2, "SIGN IN", targetRpId, 0);
+                showDisplayMessage(2, operationLabel("SIGN IN"), targetRpId, 0);
 
                 bool biometricCanceled = false;
                 unsigned long authStart = millis();
                 unsigned long lastKeepAlive = 0;
 
                 while (millis() - authStart < 15000) {
-                    if (hasPendingCommand && pendingCmd == CTAPHID_CANCEL && pendingChannel == channel) {
-                        hasPendingCommand = false;
+                    if (interrupted(channel)) {
                         biometricCanceled = true;
                         break;
                     }
@@ -2410,18 +2468,18 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
             uint8_t** sig; size_t* sLen; volatile bool done; bool res;
         } sCtx = {storedAlgId, storedPrivateKeyHex, signBuffer, signLen, &signatureASN1, &finalSigLen, false, false};
 
-        BaseType_t gaSignTaskRc = xTaskCreatePinnedToCore([](void* p){
+        bool gaSignTaskRc = cryptoJobStart([](void* p){
             AsyncSignAuth* c = (AsyncSignAuth*)p;
             c->res = generateAlgSignature(c->alg, c->pk, c->msg, c->mLen, c->sig, c->sLen);
             c->done = true;
-            vTaskDelete(NULL);
-        }, "PQC_SignAuth", 131072, &sCtx, 1, NULL, 1);
+        }, &sCtx, "PQC_SignAuth", cryptoStackBytes(storedAlgId));
+        if (!gaSignTaskRc) sCtx.done = true;
 
         unsigned long lastKeepAliveAuth = millis();
         unsigned long gaSignStart = millis();
         while (!sCtx.done) {
             if (millis() - lastKeepAliveAuth > 300) {
-                uint8_t status = 0x02;
+                uint8_t status = 0x01;
                 sendCtapResponse(channel, CTAPHID_KEEPALIVE, &status, 1);
                 lastKeepAliveAuth = millis();
             }
@@ -2899,14 +2957,13 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
                 free(responseBuffer);
                 return;
             }
-            showDisplayMessage(2, "VERIFY USER", rpIdBuf[0] ? String(rpIdBuf) : String(UI_PROMPT_VERIFY), 0);
+            showDisplayMessage(2, operationLabel("VERIFY USER"), rpIdBuf[0] ? String(rpIdBuf) : String(UI_PROMPT_VERIFY), 0);
             bool uvDone = false;
             bool uvCanceled = false;
             unsigned long uvStart = millis();
             unsigned long uvKeepAlive = 0;
             while (millis() - uvStart < 15000) {
-                if (hasPendingCommand && pendingCmd == CTAPHID_CANCEL && pendingChannel == channel) {
-                    hasPendingCommand = false;
+                if (interrupted(channel)) {
                     uvCanceled = true;
                     break;
                 }
@@ -3035,6 +3092,12 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         return;
     }
     else if (ctap2Cmd == 0x07) {
+        if (channel == FIDO_BLE_CHANNEL) {
+            uint8_t err = CTAP2_ERR_TOUCH_CONFLICT;
+            sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
+            free(responseBuffer);
+            return;
+        }
         if (millis() - fidoPowerUpMillis > 10000UL) {
             uint8_t err = CTAP2_ERR_NOT_ALLOWED;
             sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
@@ -3056,8 +3119,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         unsigned long lastKeepAlive = 0;
 
         while (millis() - authStart < 15000) {
-            if (hasPendingCommand && pendingCmd == CTAPHID_CANCEL && pendingChannel == channel) {
-                hasPendingCommand = false;
+            if (interrupted(channel)) {
                 biometricCanceled = true;
                 break;
             }
@@ -3090,6 +3152,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         }
 
         resetFido2System();
+        bleShutdownAfterReset();
         pinTokens.invalidateAll();
         sessionKeyValid = false;
         uvPresencePending = false;
@@ -3204,18 +3267,18 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
             uint8_t** sig; size_t* sLen; volatile bool done; bool res;
         } sCtx = {storedAlgId, storedPrivateKeyHex, signBuffer, signLen, &signatureASN1, &finalSigLen, false, false};
 
-        BaseType_t gnaSignTaskRc = xTaskCreatePinnedToCore([](void* p){
+        bool gnaSignTaskRc = cryptoJobStart([](void* p){
             AsyncSignAuth* c = (AsyncSignAuth*)p;
             c->res = generateAlgSignature(c->alg, c->pk, c->msg, c->mLen, c->sig, c->sLen);
             c->done = true;
-            vTaskDelete(NULL);
-        }, "PQC_SignAuthNext", 131072, &sCtx, 1, NULL, 1);
+        }, &sCtx, "PQC_SignAuthNext", cryptoStackBytes(storedAlgId));
+        if (!gnaSignTaskRc) sCtx.done = true;
 
         unsigned long lastKeepAliveAuth = millis();
         unsigned long gnaSignStart = millis();
         while (!sCtx.done) {
             if (millis() - lastKeepAliveAuth > 300) {
-                uint8_t status = 0x02;
+                uint8_t status = 0x01;
                 sendCtapResponse(channel, CTAPHID_KEEPALIVE, &status, 1);
                 lastKeepAliveAuth = millis();
             }
@@ -3409,8 +3472,6 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         }
 
         if (hasSet) {
-            static uint32_t largeBlobChannel = 0;
-            static unsigned long largeBlobLastMs = 0;
             if (isFidoPinSet() || (!AUTH_BUTTON_ONLY && getEnrolledFingerprintCount() > 0)) {
                 uint8_t authError = 0x00;
                 if (blobPinParamLen == 0) {
@@ -3459,7 +3520,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
                     free(responseBuffer);
                     return;
                 }
-                showDisplayMessage(2, "WRITE BLOB", UI_PROMPT_VERIFY, 0);
+                showDisplayMessage(2, operationLabel("WRITE BLOB"), UI_PROMPT_VERIFY, 0);
                 if (!fidoVerifyFingerprint()) {
                     showDisplayMessage(1, "VERIFICATION FAILED", "", 1500);
                     uint8_t err = 0x2F;
@@ -3721,6 +3782,8 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
             }
 
             enumRpActive = true;
+            enumChannel = channel;
+            enumStartedMs = millis();
             String currentRp = enumRpList[enumRpIdx++];
             uint8_t rpHash[32];
             mbedtls_md_context_t sha_ctx;
@@ -3745,12 +3808,13 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         }
 
         else if (subCommand == 0x03) {
-            if (!enumRpActive) {
+            if (!enumerationUsable(enumRpActive, channel)) {
                 uint8_t err = CTAP2_ERR_NOT_ALLOWED;
                 sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
                 free(responseBuffer);
                 return;
             }
+            enumStartedMs = millis();
             if (enumRpIdx >= enumRpList.size()) {
                 uint8_t err = 0x2E;
                 sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
@@ -3812,6 +3876,8 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
             }
 
             enumCredActive = true;
+            enumChannel = channel;
+            enumStartedMs = millis();
 
             String credHex = enumCredList[enumCredIdx++];
             String rpId, userIdHex, userName, privKeyHex;
@@ -3859,12 +3925,13 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         }
 
         else if (subCommand == 0x05) {
-            if (!enumCredActive) {
+            if (!enumerationUsable(enumCredActive, channel)) {
                 uint8_t err = CTAP2_ERR_NOT_ALLOWED;
                 sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
                 free(responseBuffer);
                 return;
             }
+            enumStartedMs = millis();
             if (enumCredIdx >= enumCredList.size()) {
                 uint8_t err = 0x2E;
                 sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
@@ -4064,7 +4131,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
                 outCanceled = true;
                 return 0x0A;
             }
-            showDisplayMessage(2, "BIO ENROLL", sampleIndex == 1 ? "Place finger" : "Place again", 0);
+            showDisplayMessage(2, operationLabel("BIO ENROLL"), sampleIndex == 1 ? "Place finger" : "Place again", 0);
 
             unsigned long waitStart = millis();
             unsigned long lastKeepAlive = 0;
@@ -4072,8 +4139,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
 #if AUTH_BUTTON_ONLY
             bool touched = false;
             while (millis() - waitStart < 15000) {
-                if (hasPendingCommand && pendingCmd == CTAPHID_CANCEL && pendingChannel == channel) {
-                    hasPendingCommand = false;
+                if (interrupted(channel)) {
                     outCanceled = true;
                     return 0x0A;
                 }
@@ -4098,8 +4164,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
 
             while (img == FINGERPRINT_NOFINGER) {
                 if (millis() - waitStart >= 15000) return 0x09;
-                if (hasPendingCommand && pendingCmd == CTAPHID_CANCEL && pendingChannel == channel) {
-                    hasPendingCommand = false;
+                if (interrupted(channel)) {
                     outCanceled = true;
                     return 0x0A;
                 }
@@ -4414,13 +4479,12 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
                     free(responseBuffer);
                     return;
                 }
-                showDisplayMessage(2, "LIST FINGERS", UI_PROMPT_VERIFY, 0);
+                showDisplayMessage(2, operationLabel("LIST FINGERS"), UI_PROMPT_VERIFY, 0);
                 bool canceled = false;
                 unsigned long authStart = millis();
                 unsigned long lastKeepAlive = 0;
                 while (millis() - authStart < 15000) {
-                    if (hasPendingCommand && pendingCmd == CTAPHID_CANCEL && pendingChannel == channel) {
-                        hasPendingCommand = false;
+                    if (interrupted(channel)) {
                         canceled = true;
                         break;
                     }
@@ -4560,6 +4624,15 @@ struct HidOutputGuard {
     ~HidOutputGuard() { hidInOutput = false; }
 };
 
+bool FIDO2HIDDevice::admitUsbRequest(uint32_t channel, uint8_t cmd, const uint8_t *data, uint16_t len) {
+    FidoTouchClass touch = FIDO_TOUCH_NONE;
+    if (cmd == CTAPHID_CBOR) touch = fidoClassifyCtap2(data, len);
+    else if (cmd == CTAPHID_MSG) touch = fidoClassifyU2f(data, len);
+    if (fidoTransportAdmit(FIDO_TRANSPORT_USB, touch) || cmd == CTAPHID_INIT) return true;
+    queueHidError(channel, 0x06);
+    return false;
+}
+
 void FIDO2HIDDevice::_onOutput(uint8_t report_id, const uint8_t* buffer, uint16_t len) {
     if (len < 7) return;
     HidOutputGuard hidGuard;
@@ -4604,7 +4677,7 @@ void FIDO2HIDDevice::_onOutput(uint8_t report_id, const uint8_t* buffer, uint16_
     fidoLogf("HID", "pkt ch=%08X b4=%02X len=%u exp=%u rcv=%u pend=%d", (unsigned)channel, buffer[4], (unsigned)len, (unsigned)ctapExpectedLen, (unsigned)ctapReceivedLen, hasPendingCommand ? 1 : 0);
 #endif
 
-    if (channel == 0 || (channel == 0xFFFFFFFF && buffer[4] != CTAPHID_INIT)) {
+    if (channel == 0 || channel == FIDO_BLE_CHANNEL || (channel == 0xFFFFFFFF && buffer[4] != CTAPHID_INIT)) {
         queueHidError(channel, 0x0B);
         return;
     }
@@ -4652,6 +4725,7 @@ void FIDO2HIDDevice::_onOutput(uint8_t report_id, const uint8_t* buffer, uint16_
         }
 
         if (ctapExpectedLen == 0) {
+            if (!admitUsbRequest(channel, cmd, nullptr, 0)) return;
             pendingChannel = channel;
             pendingCmd = cmd;
             pendingLen = 0;
@@ -4724,7 +4798,7 @@ void FIDO2HIDDevice::_onOutput(uint8_t report_id, const uint8_t* buffer, uint16_
             pendingDataCapacity = ctapExpectedLen;
         }
 
-        if (pendingData) {
+        if (pendingData && admitUsbRequest(channel, ctapCurrentCmd, ctapBuffer, ctapExpectedLen)) {
             pendingChannel = channel;
             pendingCmd = ctapCurrentCmd;
             memcpy(pendingData, ctapBuffer, ctapExpectedLen);
@@ -4735,6 +4809,73 @@ void FIDO2HIDDevice::_onOutput(uint8_t report_id, const uint8_t* buffer, uint16_
         ctapExpectedLen = 0;
         ctapReceivedLen = 0;
     }
+}
+
+static void finishUsbRequest(FIDO2HIDDevice &device) {
+    if (!device.hasPendingCommand) fidoTransportFinish(FIDO_TRANSPORT_USB);
+}
+
+bool FIDO2HIDDevice::interrupted(uint32_t channel) {
+    if (channel == FIDO_BLE_CHANNEL) {
+        if (hasPendingCommand && pendingCmd == CTAPHID_CANCEL) {
+            hasPendingCommand = false;
+        } else if (hasPendingCommand && pendingCmd == CTAPHID_INIT && pendingLen >= 8) {
+            uint8_t nonce[8];
+            memcpy(nonce, pendingData, sizeof(nonce));
+            uint32_t initChannel = pendingChannel;
+            hasPendingCommand = false;
+            processCtapCommand(initChannel, CTAPHID_INIT, nonce, sizeof(nonce));
+        }
+        if (fidoTransportConflicted(FIDO_TRANSPORT_BLE)) {
+            interruptedByConflict = true;
+            return true;
+        }
+        return bleCancelRequested(bleRequestGeneration);
+    }
+    if (hasPendingCommand && pendingCmd == CTAPHID_CANCEL && pendingChannel == channel) {
+        hasPendingCommand = false;
+        return true;
+    }
+    if (fidoTransportConflicted(FIDO_TRANSPORT_USB)) {
+        interruptedByConflict = true;
+        return true;
+    }
+    return false;
+}
+
+void FIDO2HIDDevice::pollBle() {
+    static uint32_t seenGeneration = 0;
+    uint32_t generation = bleConnectionGeneration();
+    if (generation != seenGeneration) {
+        seenGeneration = generation;
+        forgetBleBoundState();
+    }
+    BleRequest request;
+    if (!bleTakeRequest(request)) return;
+    if (request.generation != seenGeneration) {
+        seenGeneration = request.generation;
+        forgetBleBoundState();
+    }
+    currentTransport = FIDO_TRANSPORT_BLE;
+    interruptedByConflict = false;
+    bleRequestGeneration = request.generation;
+
+    if (request.command == FIDO_BLE_CMD_PING) {
+        sendCtapResponse(FIDO_BLE_CHANNEL, CTAPHID_PING, request.data, request.length);
+    } else if (fidoBleCarriesU2f(request.revision, request.data, request.length)) {
+        processU2fCommand(FIDO_BLE_CHANNEL, request.data, request.length);
+    } else if (bleCancelRequested(request.generation)) {
+        uint8_t status = 0x2D;
+        sendCtapResponse(FIDO_BLE_CHANNEL, CTAPHID_CBOR, &status, 1);
+    } else {
+        processCborCommand(FIDO_BLE_CHANNEL, request.data, request.length);
+    }
+
+    memset(request.data, 0, request.length);
+    free(request.data);
+    bleFinishRequest(request.generation);
+    currentTransport = FIDO_TRANSPORT_USB;
+    interruptedByConflict = false;
 }
 
 void FIDO2HIDDevice::poll() {
@@ -4755,23 +4896,34 @@ void FIDO2HIDDevice::poll() {
     uint8_t  cmd  = pendingCmd;
     uint16_t dlen = pendingLen;
 
+    currentTransport = FIDO_TRANSPORT_USB;
+    interruptedByConflict = false;
+
     if (dlen == 0) {
         hasPendingCommand = false;
         processCtapCommand(ch, cmd, nullptr, 0);
+        finishUsbRequest(*this);
         return;
     }
 
     uint8_t* data = (uint8_t*)malloc(dlen);
     if (!data) {
         hasPendingCommand = false;
+        finishUsbRequest(*this);
         return;
     }
 
     memcpy(data, pendingData, dlen);
     hasPendingCommand = false;
 
+    if ((cmd == CTAPHID_CBOR || cmd == CTAPHID_MSG) && !admitUsbRequest(ch, cmd, data, dlen)) {
+        free(data);
+        return;
+    }
+
     processCtapCommand(ch, cmd, data, dlen);
     free(data);
+    finishUsbRequest(*this);
 }
 
 FIDO2HIDDevice FidoHID;

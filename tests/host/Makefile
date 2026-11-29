@@ -30,6 +30,20 @@ validate: test_ctap_validate
 test_security_logic: test_security_logic.cpp ../../src/TouchArbiter.cpp ../../src/PinTokens.cpp ../../src/PasswordGenerator.cpp ../../include/TouchArbiter.h ../../include/PinTokens.h ../../include/PinThrottle.h ../../include/PasswordGenerator.h
 	$(CXX) -std=c++17 -g -O1 -Wall -Wextra -I../../include $(SAN) $(filter %.cpp,$^) -o $@ -lcrypto
 
+test_ble: test_ble.cpp ../../src/CtapBle.cpp ../../src/TransportArbiter.cpp ../../src/CborEngine.cpp ../../include/CtapBle.h ../../include/TransportArbiter.h
+	$(CXX) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
+
+ble: test_ble
+	$(ASAN_ENV) ./test_ble
+
+LINK_SRC = ../../src/LineAssembler.cpp ../../src/ManagementPolicy.cpp
+
+test_link: test_link.cpp $(LINK_SRC) ../../include/LineAssembler.h ../../include/ManagementPolicy.h
+	$(CXX) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
+
+link: test_link
+	$(ASAN_ENV) ./test_link
+
 logic: test_security_logic
 	$(ASAN_ENV) ./test_security_logic
 
@@ -54,4 +68,14 @@ storage-legacy: test_storage_legacy
 	./test_storage_legacy
 
 clean:
-	rm -rf fuzz_cbor fuzz_cbor_lf test_cbor_strict test_security_logic test_storage test_storage_legacy legacy
+	rm -rf fuzz_cbor fuzz_cbor_lf test_cbor_strict test_ble test_link test_mldsa test_security_logic test_storage test_storage_legacy legacy
+
+CC ?= gcc
+MLDSA_LIB = ../../lib/mldsa-native
+MLDSA_FLAGS = -std=c11 -g -O2 -Wall -Wextra -Wno-unused-parameter -I../../include -I$(MLDSA_LIB)/mldsa $(SAN)
+
+test_mldsa: test_mldsa.c ../../include/MlDsa.h $(wildcard $(MLDSA_LIB)/build/* $(MLDSA_LIB)/mldsa/*)
+	$(CC) $(MLDSA_FLAGS) test_mldsa.c $(MLDSA_LIB)/build/mldsa_all.c -o $@
+
+mldsa: test_mldsa
+	$(ASAN_ENV) ./test_mldsa

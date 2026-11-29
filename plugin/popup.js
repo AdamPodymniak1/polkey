@@ -1,5 +1,6 @@
 const statusDiv = document.getElementById('status');
 const openBtn = document.getElementById('openDashboardBtn');
+const bluetoothConnectBtn = document.getElementById('openBluetoothBtn');
 const authSection = document.getElementById('authSection');
 const pinInput = document.getElementById('pinInput');
 const navTabs = document.getElementById('navTabs');
@@ -15,8 +16,24 @@ const DEVICE_ERRORS = {
     TOUCH_TIMEOUT: "No confirmation on the device, operation cancelled.",
     TOUCH_CANCELLED: "Operation cancelled on the device.",
     UNKNOWN_FINGER: "Finger not recognised.",
-    STORAGE_TAMPERED: "Storage was modified outside the device. Only a factory reset is possible."
+    STORAGE_TAMPERED: "Storage was modified outside the device. Only a factory reset is possible.",
+    USB_ONLY: "This operation is only available over USB.",
+    SESSION_BUSY: "The device is in use over USB.",
+    SESSION_TAKEN: "The session was taken over over USB.",
+    NOT_RUNNING: "Bluetooth is not running on the device.",
+    NOT_SUPPORTED: "This firmware has no Bluetooth support.",
+    SAVE_FAILED: "The device could not save the setting."
 };
+const BLE_NOTICES = {
+    ENABLED: "Bluetooth enabled. The device is restarting.",
+    DISABLED: "Bluetooth disabled. The device is restarting.",
+    PAIRING_STARTED: "Pairing is open for 60 seconds.",
+    PAIRED: "Bluetooth device paired.",
+    PAIRING_FAILED: "Bluetooth pairing failed.",
+    PAIRING_ENDED: "Bluetooth pairing closed.",
+    FORGOTTEN: "Bluetooth pairings removed."
+};
+let currentTransport = null;
 
 function showAuthNotice(text) {
     let notice = document.getElementById("pinErr");
@@ -57,6 +74,8 @@ document.querySelectorAll('.tab-btn').forEach(button => {
             document.getElementById('btnListFido').click();
         } else if (button.dataset.tab === "tab-totp") {
             document.getElementById('btnListTotp').click();
+        } else if (button.dataset.tab === "tab-settings") {
+            document.getElementById('btnBleStatus').click();
         }
     });
 });
@@ -81,18 +100,26 @@ function checkStatus() {
             authSection.style.display = 'none';
             document.getElementById('disconnectBtn').style.display = 'none';
             openBtn.style.display = 'block';
+            bluetoothConnectBtn.style.display = 'block';
             navTabs.style.display = 'none';
             isAuthenticated = false;
+            currentTransport = null;
         } else {
             openBtn.style.display = 'none';
+            bluetoothConnectBtn.style.display = response.connected ? 'none' : 'block';
             document.getElementById('disconnectBtn').style.display = response.connected ? 'block' : 'none';
             currentAuthState = response.authState;
+            currentTransport = response.transport;
+            const overBluetooth = currentTransport === "bluetooth";
+            const resetButton = document.getElementById('btnFactoryReset');
+            resetButton.disabled = overBluetooth;
+            resetButton.textContent = overBluetooth ? "Factory Reset (USB only)" : "Factory Reset (Wipe All)";
             
             if (response.authState === "READY" || response.authState === "AWAITING_FINGERPRINT") {
                 if (!isAuthenticated) {
                     isAuthenticated = true;
                     navTabs.style.display = 'flex';
-                    statusDiv.innerText = "Vault Unlocked";
+                    statusDiv.innerText = overBluetooth ? "Vault Unlocked (Bluetooth)" : "Vault Unlocked";
                     statusDiv.style.color = "lime";
                     authSection.style.display = 'none';
                 }
@@ -103,6 +130,10 @@ function checkStatus() {
                 
                 if (response.authState === "PAIRING_REQ") {
                     statusDiv.innerText = "Confirm pairing in the terminal tab";
+                    statusDiv.style.color = "orange";
+                    authSection.style.display = 'none';
+                } else if (response.authState === "NEW_PIN_REQ" && overBluetooth) {
+                    statusDiv.innerText = "Connect over USB to create a PIN";
                     statusDiv.style.color = "orange";
                     authSection.style.display = 'none';
                 } else if (response.authState === "PIN_REQ" || response.authState === "NEW_PIN_REQ") {
@@ -129,6 +160,59 @@ const submitPin = () => {
 document.getElementById('submitPinBtn').onclick = submitPin;
 pinInput.addEventListener("keyup", (e) => { if (e.key === "Enter") submitPin(); });
 openBtn.onclick = () => chrome.tabs.create({ url: "dashboard.html", pinned: true, active: false });
+
+bluetoothConnectBtn.onclick = async () => {
+    const url = chrome.runtime.getURL("dashboard.html");
+    const tabs = await chrome.tabs.query({});
+    const existing = tabs.find(tab => tab.url === url);
+    if (existing) await chrome.tabs.update(existing.id, { active: true });
+    else await chrome.tabs.create({ url: "dashboard.html", pinned: true, active: true });
+};
+
+function sendBle(cmd, question) {
+    if (question && !confirm(question)) return;
+    chrome.runtime.sendMessage({ target: "dashboard", type: "SEND", payload: { cmd: cmd } });
+}
+
+function closesLink() {
+    return currentTransport === "bluetooth" ? " This Bluetooth connection will be closed." : "";
+}
+
+document.getElementById('btnBleStatus').onclick = () => sendBle("BLE_STATUS");
+document.getElementById('btnBleEnable').onclick = () =>
+    sendBle("BLE_ENABLE", "Enable Bluetooth on the key? The device restarts.");
+document.getElementById('btnBlePair').onclick = () =>
+    sendBle("BLE_PAIR", "Open Bluetooth pairing for 60 seconds?" + closesLink());
+document.getElementById('btnBleForget').onclick = () =>
+    sendBle("BLE_FORGET", "Remove all Bluetooth pairings on the key?" + closesLink());
+document.getElementById('btnBleDisable').onclick = () =>
+    sendBle("BLE_DISABLE", "Disable Bluetooth and remove all pairings? The device restarts.");
+
+function renderBleStatus(data) {
+    let text = "Disabled.";
+    if (data.enabled) {
+        text = data.running
+            ? `Enabled, paired devices: ${Number(data.bonds) || 0}${data.pairing ? ", pairing open" : ""}.`
+            : "Enabled but not running.";
+    }
+    document.getElementById('bleStatus').textContent = text;
+    document.getElementById('btnBleEnable').style.display = data.enabled ? 'none' : 'block';
+    ['btnBlePair', 'btnBleForget', 'btnBleDisable'].forEach(id => {
+        document.getElementById(id).style.display = data.enabled ? 'block' : 'none';
+    });
+}
+
+function handleBleEvent(json) {
+    const passkey = document.getElementById('blePasskey');
+    if (json.event === "STATUS" && json.data) return renderBleStatus(json.data);
+    if (json.event === "PASSKEY" && json.data) {
+        passkey.textContent = `Pairing code: ${json.data.code}`;
+        return showMsg("Type the pairing code on the new device.", "orange");
+    }
+    if (["PAIRED", "PAIRING_FAILED", "PAIRING_ENDED"].includes(json.event)) passkey.textContent = "";
+    if (BLE_NOTICES[json.event]) showMsg(BLE_NOTICES[json.event], "lime");
+    if (json.event === "PAIRED" || json.event === "FORGOTTEN") sendBle("BLE_STATUS");
+}
 
 document.getElementById('disconnectBtn').onclick = () => {
     chrome.runtime.sendMessage({ target: "dashboard", type: "SEND", payload: { cmd: "DISCONNECT" } });
@@ -578,7 +662,9 @@ chrome.runtime.onMessage.addListener((message, sender) => {
         if (!json) return;
 
         if (json.type === "event") {
-            if (json.module === "STORAGE" && json.event === "STATS" && json.data) {
+            if (json.module === "BLE") {
+                handleBleEvent(json);
+            } else if (json.module === "STORAGE" && json.event === "STATS" && json.data) {
                 const d = json.data;
                 renderStats(d.total_bytes, d.used_bytes, d.free_bytes, d.usage_percent, d.passwords_count, d.passkeys_count);
             } else if (json.module === "PASS" && json.event === "LIST" && json.data) {

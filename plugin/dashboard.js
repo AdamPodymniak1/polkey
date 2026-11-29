@@ -1,4 +1,5 @@
-let port, reader, keepReading = false;
+let link = null;
+let connecting = false;
 let tunnel = null;
 let pendingPairing = null;
 let localKeyPair = null;
@@ -12,6 +13,7 @@ let pendingGetPassword = null;
 
 const terminal = document.getElementById('terminal');
 const connectBtn = document.getElementById('connectBtn');
+const bluetoothBtn = document.getElementById('bluetoothBtn');
 const inputField = document.getElementById('input');
 const sendBtn = document.getElementById('sendBtn');
 
@@ -44,60 +46,153 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (ports.length > 0) await connect();
 
     navigator.serial.addEventListener('connect', async () => { if (!isConnected) await connect(); });
-    navigator.serial.addEventListener('disconnect', async () => { if (isConnected) await disconnect(); });
+    navigator.serial.addEventListener('disconnect', async () => {
+        if (link && link.kind === "usb") await disconnect();
+    });
 });
 
 connectBtn.onclick = async () => {
-    if (port && port.readable) await disconnect();
-    else await connect();
+    if (link && link.kind === "usb") return disconnect();
+    if (link) await disconnect(false);
+    await connect();
 };
 
+bluetoothBtn.onclick = async () => {
+    if (link && link.kind === "bluetooth") return disconnect(false);
+    await connectBluetooth();
+};
+
+function showConnected(kind) {
+    connectBtn.innerText = kind === "usb" ? "Disconnect" : "Connect over USB";
+    bluetoothBtn.innerText = kind === "bluetooth" ? "Disconnect Bluetooth" : "Connect over Bluetooth";
+    inputField.disabled = !kind;
+    sendBtn.disabled = !kind;
+}
+
+async function openSerialLink() {
+    const ports = await navigator.serial.getPorts();
+    const port = ports.length > 0 ? ports[0] : await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+
+    const reader = port.readable.getReader();
+    let keepReading = true;
+    const readLoop = async () => {
+        let rxBuffer = "";
+        const decoder = new TextDecoder();
+        while (keepReading) {
+            try {
+                const { value, done } = await reader.read();
+                if (done) break;
+
+                rxBuffer += decoder.decode(value, { stream: true });
+                const lines = rxBuffer.split('\n');
+                rxBuffer = lines.pop();
+
+                for (let line of lines) {
+                    line = line.trim();
+                    if (line && keepReading) await handleSerialLine(line);
+                }
+            } catch (e) { break; }
+        }
+    };
+
+    return {
+        kind: "usb",
+        start: readLoop,
+        write: async (text) => {
+            if (!port.writable) return;
+            const writer = port.writable.getWriter();
+            try {
+                await writer.write(new TextEncoder().encode(text));
+            } finally {
+                writer.releaseLock();
+            }
+        },
+        close: async () => {
+            keepReading = false;
+            try {
+                await reader.cancel();
+                reader.releaseLock();
+            } catch (e) {}
+            try { await port.close(); } catch (e) {}
+        }
+    };
+}
+
+async function startLink(opened) {
+    link = opened;
+    isConnected = true;
+    showConnected(opened.kind);
+    if (opened.start) opened.start();
+    await startHandshake();
+}
+
 async function connect() {
+    if (connecting || link) return;
+    connecting = true;
     try {
-        const ports = await navigator.serial.getPorts();
-        if (ports.length > 0) port = ports[0];
-        else port = await navigator.serial.requestPort();
-        
-        await port.open({ baudRate: 115200 });
-        
-        connectBtn.innerText = "Disconnect";
-        inputField.disabled = false;
-        sendBtn.disabled = false;
-        keepReading = true;
-        isConnected = true;
-
-        readLoop();
-
-        await startHandshake();
+        await startLink(await openSerialLink());
     } catch (err) {
         terminal.innerText += `[System Error] Initialization failed\n`;
+    } finally {
+        connecting = false;
     }
 }
 
-async function disconnect() {
-    if (port && port.writable) {
+async function connectBluetooth() {
+    if (connecting) return;
+    if (!navigator.bluetooth) {
+        terminal.innerText += "[System Error] This browser has no Web Bluetooth support.\n";
+        return;
+    }
+    connecting = true;
+    let opened = null;
+    try {
+        if (link) await disconnect(false);
+        opened = await PolkeyBluetooth.open(
+            (line) => (link === opened ? handleSerialLine(line) : undefined),
+            () => {
+                if (!opened || link !== opened) return;
+                terminal.innerText += "[System] Bluetooth connection lost.\n";
+                disconnect(false);
+            }
+        );
+        await startLink(opened);
+    } catch (err) {
+        terminal.innerText += `[System Error] Bluetooth connection failed: ${err.message}\n` +
+            "Pair the key in the system Bluetooth settings first.\n";
+        if (link) await disconnect(false);
+    } finally {
+        connecting = false;
+    }
+}
+
+async function disconnect(closeWindow = true) {
+    const current = link;
+    if (current) {
         try {
-            if (tunnel) await sendSecure({ cmd: "DISCONNECT" });
+            if (tunnel) {
+                await Promise.race([
+                    sendSecure({ cmd: "DISCONNECT" }),
+                    new Promise(resolve => setTimeout(resolve, 2000))
+                ]);
+            }
             await new Promise(resolve => setTimeout(resolve, 100));
         } catch (err) {}
     }
-    keepReading = false;
+    if (link !== current) return;
+    link = null;
     isConnected = false;
     tunnel = null;
     pendingPairing = null;
+    showPairingPanel(false);
     setAuthState("UNKNOWN");
     pendingAutoGenerate = null;
     pendingGetPassword = null;
+    showConnected(null);
 
-    if (reader) {
-        await reader.cancel();
-        reader.releaseLock();
-    }
-    if (port) {
-        await port.close();
-        port = null;
-    }
-    window.close();
+    if (current) await current.close();
+    if (closeWindow) window.close();
 }
 
 function processIncomingLine(text) {
@@ -482,35 +577,27 @@ async function handleSerialLine(line) {
         return;
     }
     terminal.innerText += `[unencrypted] ${line}\n`;
+    const refusal = sessionRefusal(line);
+    if (refusal) {
+        chrome.runtime.sendMessage({ target: "popup", type: "SERIAL_OUTPUT", text: line, json: refusal }).catch(() => {});
+        await disconnect(false);
+    }
 }
 
-async function readLoop() {
-    reader = port.readable.getReader();
-    let rxBuffer = "";
-    const decoder = new TextDecoder();
-
-    while (keepReading) {
-        try {
-            const { value, done } = await reader.read();
-            if (done) break;
-
-            rxBuffer += decoder.decode(value, { stream: true });
-            const lines = rxBuffer.split('\n');
-            rxBuffer = lines.pop();
-
-            for (let line of lines) {
-                line = line.trim();
-                if (line) await handleSerialLine(line);
-            }
-        } catch (e) { break; }
+function sessionRefusal(line) {
+    try {
+        const message = JSON.parse(line);
+        const refused = message && message.type === "error" &&
+            (message.error_code === "SESSION_BUSY" || message.error_code === "SESSION_TAKEN");
+        return refused ? { type: "error", module: "SYS", error_code: message.error_code } : null;
+    } catch (e) {
+        return null;
     }
 }
 
 async function sendRaw(text) {
-    if (!port || !port.writable) return;
-    const writer = port.writable.getWriter();
-    await writer.write(new TextEncoder().encode(text));
-    writer.releaseLock();
+    if (!link) return;
+    await link.write(text);
 }
 
 function sendSecure(payload) {
@@ -525,7 +612,9 @@ function sendSecure(payload) {
         new DataView(iv.buffer).setBigUint64(4, BigInt(current.sendCounter++));
         const cipherBuffer = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, current.sendKey, new TextEncoder().encode(text));
         await sendRaw(`ENC:${bufferToHex(iv)}:${bufferToHex(cipherBuffer)}\n`);
-    }).catch(() => {});
+    }).catch(() => {
+        terminal.innerText += "[System] The command could not be sent.\n";
+    });
     return sendQueue;
 }
 
@@ -581,7 +670,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (message.type === "PING") {
-        sendResponse({ connected: isConnected, authState: authState });
+        sendResponse({ connected: isConnected, authState: authState, transport: link ? link.kind : null });
     } else if (message.type === "ACTIVE_SITE") {
         sendResponse({ status: "ok" });
     } else if (message.type === "CMD_LIST_PASS") {

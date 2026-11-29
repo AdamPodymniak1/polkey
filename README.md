@@ -2,7 +2,7 @@
 
 > Swiss Knife for all your cybersecurity needs
 
-Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32-S3. It serves as a secure password vault, a FIDO2/WebAuthn authenticator (passes open-source FIDO2 compliance tests, not FIDO Certified), and a TOTP generator. Featuring biometric authentication, True Random Number Generation (TRNG), AES-GCM encryption, and cutting-edge Post-Quantum Cryptography (ML-DSA), Polkey provides enterprise-grade security in a portable, self-contained hardware token.
+Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32-S3. It serves as a secure password vault, a FIDO2/WebAuthn authenticator (passes open-source FIDO2 compliance tests, not FIDO Certified), and a TOTP generator, over USB and optionally over Bluetooth LE, with a browser extension and an Android app. Featuring biometric authentication, True Random Number Generation (TRNG), AES-GCM encryption, and cutting-edge Post-Quantum Cryptography (ML-DSA), Polkey provides enterprise-grade security in a portable, self-contained hardware token.
 
 ---
 
@@ -10,7 +10,7 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 
 ### Chrome Extension Integration
 
-* **WebSerial Hardware Link:** Establishes an authenticated, encrypted WebSerial connection with the ESP32-S3 board through `dashboard.html`. The device signs the ECDH P-256 key exchange with its own identity key, the extension remembers that key after you compare the pairing code shown on the OLED, and every message is protected with AES-256-GCM with separate keys and counters per direction.
+* **WebSerial and Web Bluetooth Link:** Establishes an authenticated, encrypted connection with the ESP32-S3 board through `dashboard.html`, over USB (Web Serial) or Bluetooth LE (Web Bluetooth). The device signs the ECDH P-256 key exchange with its own identity key, the extension remembers that key after you compare the pairing code shown on the OLED, and every message is protected with AES-256-GCM with separate keys and counters per direction.
 
 
 * **Context Menu Autofill:** Right-click context menu options to autofill saved credentials or automatically generate and save new passwords for the active domain.
@@ -34,7 +34,7 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 * **FIDO2 & WebAuthn:** Supports MakeCredential and GetAssertion flows, Resident Passkeys, and the CTAP2 HID protocol. Passes the open-source [`solokeys/fido2-tests`](https://github.com/solokeys/fido2-tests) compliance suite (194 passed, 8 skipped as Trezor- or NFC-only; run on 2026-11-29 with the `pm-fp-oled-test` build, which simulates user presence, using a locally adjusted copy of the suite). It is **not certified** by the FIDO Alliance and has not been run against the official FIDO Alliance Conformance Tools.
 
 
-* **Post-Quantum Ready:** Implements ML-DSA (44, 65, 87), using the C implementation from the [PQClean](https://github.com/PQClean/PQClean) project (archived upstream, kept deliberately), alongside standard algorithms (ES256, Ed25519, RS256).
+* **Post-Quantum Ready:** Implements ML-DSA (44, 65, 87) alongside standard algorithms (ES256, Ed25519, RS256), using [mldsa-native](https://github.com/pq-code-package/mldsa-native) v2.1.0 in its reduced-RAM mode, so it works with Bluetooth enabled. Only a 32-byte seed is stored per ML-DSA credential.
 
 
 * **FIDO2 Extensions:** Supports `hmac-secret` (used for offline login environments like Windows Hello), `credProtect`, `credBlob` and large blobs. PIN/UV tokens obtained with permissions are limited to those permissions, bound to the relying party, and short-lived.
@@ -48,6 +48,13 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 
 * **Fixed AAGUID:** Every device reports the same model identifier (`2bdfc868-9311-6a28-ec2a-83dbb1d42ad7`), so websites cannot use it to tell units apart.
 
+
+
+### Bluetooth LE
+
+* **FIDO2/U2F over BLE:** The CTAP 2.1 Bluetooth transport (service `0xFFFD`). LE Secure Connections with a passkey shown on the key, bonding, pairing only in a 60-second window, at most three paired devices, private addresses. Bluetooth is **off by default**.
+* **Password manager over BLE:** The same JSON protocol and encrypted tunnel as over USB, on a separate GATT service. One session at a time, USB takes priority. Factory reset, the first PIN and the FIDO reset work over USB only.
+* **Operating system support:** The password manager works over Bluetooth in the extension and the Android app. **Android 14 and Windows 11 do not offer Bluetooth security keys in their sign-in dialogs**, so use USB for FIDO logins there.
 
 
 ### Secure Vault & Storage
@@ -76,7 +83,7 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 * **Physical Confirmation:** Releasing, changing, deleting, exporting and importing data, changing the PIN, purging and factory reset all require a touch. Only one operation can wait for the sensor at a time; if a FIDO request and a serial request collide, both are cancelled. The OLED shows the operation and the site.
 
 
-* **Hardware TRNG:** Keys, salts, nonces and secrets come from the ESP32-S3 hardware random number generator (`esp_random` / `esp_fill_random`). The firmware does not use Wi-Fi or Bluetooth, so radio noise is **not** an entropy source here. Instead, `setup()` calls `bootloader_random_enable()` before any key material is generated, which feeds the generator with internal noise sampled by the SAR ADC and stays enabled while the firmware runs. The chip also mixes in its always-on 8 MHz internal oscillator as a secondary source.
+* **Hardware TRNG:** Keys, salts, nonces and secrets come from the ESP32-S3 hardware random number generator (`esp_random` / `esp_fill_random`). `setup()` calls `bootloader_random_enable()` before any key material is generated, which feeds the generator with internal noise sampled by the SAR ADC. When Bluetooth is enabled that source is switched off right before the radio starts, and radio noise feeds the generator instead. The chip also mixes in its always-on 8 MHz internal oscillator as a secondary source.
 
 
 
@@ -87,13 +94,16 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 1. **Hardware Connection & Pairing:** Opening the terminal establishes a WebSerial connection with the ESP32-S3, and both sides set up an encrypted tunnel. On the first connection, or after a factory reset, compare the pairing code in the terminal tab with the one on the device and confirm. Plain-text commands are rejected.
 
 
-2. **Authentication:** The user unlocks the vault by submitting the master PIN in the popup; a fingerprint cannot unlock it. Fingerprint (or button) approval on the device is requested separately for sensitive operations. The session ends after 5 minutes of inactivity or when the port is closed.
+2. **Authentication:** The user unlocks the vault by submitting the master PIN in the popup or the app; a fingerprint cannot unlock it. Fingerprint (or button) approval on the device is requested separately for sensitive operations. The session ends after 5 minutes of inactivity, when the port is closed or when the Bluetooth connection is lost.
 
 
 3. **Password Autofill:** When visiting a website, right-clicking on an input field allows you to select **Autofill Saved Password** or **Generate ESP32 Password & Save**. The extension requests the credential from the ESP32-S3 over the secure tunnel and automatically fills in the password input on the active page. Autofill works only on HTTPS pages, `localhost` and local files, fills the form that was right-clicked, and is abandoned if the tab has moved to another page before the password arrives.
 
 
 4. **TOTP Generation:** Opening the TOTP tab retrieves current epoch-synchronized 6-digit codes from the hardware, automatically updating the countdown timer every second.
+
+
+5. **Bluetooth:** Set a PIN over USB, then enable Bluetooth in the extension or the app (the key restarts) and open pairing. Pair the phone or computer with the code shown on the OLED. On builds with a display you can also hold the button on **GPIO15** for 3 seconds and confirm with a touch. The serial commands are `BLE_STATUS`, `BLE_ENABLE`, `BLE_DISABLE`, `BLE_PAIR` and `BLE_FORGET`. Every reset removes the pairings and turns Bluetooth off.
 
 
 
@@ -108,9 +118,23 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 5. Select the extension directory containing `manifest.json`, `background.js`, `popup.html`, and `dashboard.html`.
 
 
-6. Click the extension icon in your browser toolbar, then click **Open Hardware Terminal** to connect your ESP32-S3 board over WebSerial.
+6. Click the extension icon in your browser toolbar, then click **Open Hardware Terminal** to connect your ESP32-S3 board over WebSerial, or **Connect over Bluetooth** after pairing the key in the system Bluetooth settings.
 
 
+
+---
+
+## Android App
+
+The Flutter app in `app/` (Android 8 or later) manages the vault, passkeys, TOTP codes, settings, backups and the key's Bluetooth settings, over USB (with a data cable) or Bluetooth, and can act as an autofill service for passwords in supported browsers (HTTPS pages only). It locks as soon as it goes to the background.
+
+```
+cd app
+flutter test
+flutter build apk --release
+```
+
+The package is signed with the debug key of the build machine. FIDO logins on the phone are handled by Android itself, not by the app, and need the key on USB.
 
 ---
 
@@ -164,17 +188,26 @@ This project is built for the ESP32-S3 microcontroller. It requires an SSD1306 S
 * CS -> PIN 10
 
 
+**Bluetooth pairing button (optional, builds with OLED):**
+
+* One side -> PIN 15
+
+
+* Other side -> GND
+
+
 ---
 
 ## Firmware Variants (choose at flash time)
 
-Each variant is a PlatformIO environment named `<fido|pm>-<fp|btn>-<oled|nooled>`:
+Each variant is a PlatformIO environment named `<fido|pm>-<fp|btn>-<oled|nooled>` (with Bluetooth) or the same name with `-noble` (without Bluetooth, smaller image and more free RAM):
 
 | Choice | Option A | Option B |
 |---|---|---|
 | Features | `pm` = FIDO2 + password manager/TOTP | `fido` = FIDO2 only |
 | User auth | `fp` = fingerprint sensor (UP + UV) | `btn` = push button on **GPIO8** to GND (UP only) |
 | Display | `oled` = SSD1306 fitted | `nooled` = headless |
+| Bluetooth | (no suffix) = BLE available, off by default | `-noble` = Bluetooth not compiled in |
 
 ```
 pio run -e fido-btn-nooled -t upload     # example: FIDO-only, button, no OLED
@@ -188,7 +221,7 @@ The remaining environments are **not releases** and show `TEST` or `DEV` on the 
 | Environment | Purpose |
 |---|---|
 | `esp32s3-bench` | full device plus the attestation provisioning command |
-| `pm-fp-oled-test`, `pm-btn-oled-test` | automated tests: touch and fingerprint checks are skipped |
+| `pm-fp-oled-test`, `pm-btn-oled-test`, `pm-fp-oled-noble-test` | automated tests: touch and fingerprint checks are skipped |
 | `esp32s3-debug` | FIDO debug logs on the USB serial port |
 
 The test, provisioning and debug flags are refused (`#error`) outside these environments, so a stray `PLATFORMIO_BUILD_FLAGS` variable cannot weaken a release.
@@ -208,6 +241,8 @@ What the firmware does by itself:
 - **PIN:** stored as `P2$<salt>$PBKDF2-HMAC-SHA256(SHA256(pin)[:16], salt)` with a random per-device salt. The 16-byte prehash is what CTAP `clientPin` sends, so FIDO and serial PIN checks share one record. Old unsalted hashes are upgraded on the next successful PIN check.
 - **Vault key:** `PBKDF2-HMAC-SHA256(SHA256(pin)[:16], vault salt)` with a random per-device salt stored in NVS. Changing the PIN, through `UPDATE_PIN` or CTAP `changePIN`, re-encrypts the vault under a fresh salt. The new vault files and PIN record are committed together through temp files and a single NVS write, and the change is finished or discarded at boot after a power loss. A vault stored in an older format is converted at the first unlock over serial; until then CTAP `changePIN` is refused so that no data is lost. Older firmware cannot read converted data.
 - **Binding and integrity:** every encrypted record is authenticated together with its site, login or credential identifier. NVS holds a hash of each protected file; a mismatch locks the device down to a reset. Restoring a complete flash image, NVS included, is not detected, and site names and logins are stored unencrypted.
+- **ML-DSA keys:** an ML-DSA credential stores its 32-byte seed, from which the signing key is rebuilt for every login and wiped afterwards.
+- **Bluetooth:** bonding keys and the private address key are stored unencrypted in NVS and removed by every reset.
 - Release builds print no FIDO debug logs and have no core dump partition (`partitions_polkey.csv`), so a crash does not leave secrets in flash. Use the `esp32s3-debug` environment to get logs on the USB serial port.
 - `SECURITY_STATUS` reports `flash_encryption`, `secure_boot`, `efuse_hmac_key` and the active passkey key source.
 
@@ -262,7 +297,7 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 * [x] **Key Exchange:** Implemented ECDH on P-256 for the serial tunnel and the CTAP2 PIN/UV protocol.
 * [x] **PBKDF2 Integration:** Added Password-Based Key Derivation Function 2 for master PIN handling and storage key derivation.
 * [x] **AES-GCM Encryption:** Integrated hardware AES Accelerator for authenticated file encryption (GCM mode).
-* [x] **True Random Number Generator (TRNG):** Hardware RNG with the SAR ADC entropy source enabled at boot (no radio is used).
+* [x] **True Random Number Generator (TRNG):** Hardware RNG with the SAR ADC entropy source enabled at boot, or the radio while Bluetooth runs.
 * [x] **Side-Channel Protection (partial):** Constant-time comparison is used for stored PIN records, credential MACs, `pinUvAuthParam` and PIN/UV token checks. No side-channel analysis of the hardware has been done.
 * [x] **Memory Sanitization (partial):** Many code paths wipe keys and passwords after use; copies held in Arduino `String` objects and some buffers can remain in RAM.
 * [x] **Core Architecture:** Established the core system design.
@@ -293,7 +328,7 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 
 ### Post-Quantum Cryptography (PQC)
 * [x] **Dynamic Heap & PQC Integration:** Introduced dynamic heap buffering and architectural support for Post-Quantum algorithms.
-* [x] **ML-DSA Implementation:** Integrated working implementations of ML-DSA (44, 65, and 87, from PQClean) within the FIDO2 stack.
+* [x] **ML-DSA Implementation:** ML-DSA (44, 65 and 87) through mldsa-native within the FIDO2 stack, with seed-based storage, working with and without Bluetooth.
 * [x] **Performance & Stability Fixes:** Resolved memory exhaustion bugs causing ESP32-S3 lockups during ML-DSA-65/87 registrations and optimized RS256 performance.
 
 ### Password Manager & Dashboard
@@ -326,6 +361,10 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 * [x] **PQC Protocol Alignment:** Align the existing ML-DSA implementation (`algId == -48`) with finalized FIDO Alliance Post-Quantum Cryptography drafts.
 * [x] **X.509 certificate:** Save a verifiable X.509 batch certificate chain to NVS. Added to `.gitignore` and documented below under [FIDO2 Attestation Certificate Provisioning](#fido2-attestation-certificate-provisioning).
 
+### Bluetooth & Mobile
+* [x] **Bluetooth LE:** FIDO2/U2F transport and the password manager channel.
+* [x] **Android App:** Vault, passkeys, TOTP, settings, backups and autofill over USB and Bluetooth.
+
 ## Pending Roadmap & Future Tasks
 
 ### Backup, Recovery, & Others
@@ -333,6 +372,7 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 * [x] **Rethinking communication with ESP32:** Adding better communication protocols (instead of simple text).
 * [x] **Custom PCB:** Design a custom Printed Circuit Board (PCB).
 * [ ] **Browser Extension Security:** Audit the browser extension pipeline against malicious script injections and clickjacking vectors.
+* [ ] **Passkeys over Bluetooth on Android and Windows 11:** Their sign-in dialogs offer security keys over USB or NFC only. A passkey provider (an Android credential provider in the app, and a Windows 11 passkey plugin) could talk to the key over Bluetooth itself; on Windows the firmware would also need to carry CTAP over its own GATT service, because ordinary programs cannot access the FIDO service.
 
 ---
 

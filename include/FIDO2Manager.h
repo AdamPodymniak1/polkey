@@ -45,6 +45,8 @@ private:
     uint32_t ctapCurrentChannel = 0;
     unsigned long lastPacketTime = 0;
 
+    bool admitUsbRequest(uint32_t channel, uint8_t cmd, const uint8_t *data, uint16_t len);
+
 public:
     volatile bool hasPendingCommand = false;
     uint32_t pendingChannel = 0;
@@ -62,6 +64,8 @@ public:
     void processCtapCommand(uint32_t channel, uint8_t cmd, uint8_t* data, uint16_t len);
     void processCborCommand(uint32_t channel, uint8_t* data, uint16_t len);
     void poll();
+    void pollBle();
+    bool interrupted(uint32_t channel);
     void _onOutput(uint8_t report_id, const uint8_t* buffer, uint16_t len) override;
     void processU2fCommand(uint32_t channel, uint8_t* data, uint16_t len);
 };

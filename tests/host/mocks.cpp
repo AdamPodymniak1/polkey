@@ -23,7 +23,10 @@ static std::vector<std::string> g_events;
 std::map<std::string, std::vector<uint8_t>> &host_fs() { return g_fs; }
 std::map<std::string, std::vector<uint8_t>> &host_nvs() { return g_nvs; }
 
+static long g_writeBudget = -1;
+void host_limit_file_writes(long bytes) { g_writeBudget = bytes; }
 void host_reset_environment() {
+    g_writeBudget = -1;
     g_fs.clear();
     g_nvs.clear();
     g_lockDepth.clear();
@@ -82,6 +85,10 @@ size_t File::read(uint8_t *buf, size_t n) {
 size_t File::write(uint8_t c) { return write(&c, 1); }
 size_t File::write(const uint8_t *buf, size_t n) {
     if (!st || !st->valid || !st->writable) return 0;
+    if (g_writeBudget >= 0) {
+        if ((long)n > g_writeBudget) n = (size_t)g_writeBudget;
+        g_writeBudget -= (long)n;
+    }
     auto &d = g_fs[st->path];
     if (st->pos > d.size()) d.resize(st->pos);
     for (size_t i = 0; i < n; i++) {
@@ -140,7 +147,7 @@ bool SPIFFSFS::rename(const char *a, const char *b) {
 size_t SPIFFSFS::totalBytes() { return 1500000; }
 size_t SPIFFSFS::usedBytes() { size_t n = 0; for (auto &kv : g_fs) n += kv.second.size(); return n; }
 
-esp_err_t nvs_open(const char *, nvs_open_mode_t, nvs_handle_t *h) { *h = 1; return ESP_OK; }
+esp_err_t nvs_open(const char *space, nvs_open_mode_t, nvs_handle_t *h) { *h = strcmp(space, "nimble_bond") == 0 ? 2 : 1; return ESP_OK; }
 esp_err_t nvs_get_blob(nvs_handle_t, const char *key, void *out, size_t *len) {
     auto it = g_nvs.find(key);
     if (it == g_nvs.end()) return ESP_FAIL;
@@ -167,7 +174,11 @@ esp_err_t nvs_erase_key(nvs_handle_t, const char *key) {
 }
 esp_err_t nvs_commit(nvs_handle_t) { return ESP_OK; }
 void nvs_close(nvs_handle_t) {}
-esp_err_t nvs_erase_all(nvs_handle_t) { g_nvs.clear(); return ESP_OK; }
+esp_err_t nvs_erase_all(nvs_handle_t h) {
+    if (h == 2) g_nvs.erase("our_sec_1");
+    else g_nvs.clear();
+    return ESP_OK;
+}
 
 struct MdState {
     std::vector<uint8_t> data;

@@ -16,6 +16,8 @@
 #include "Base32.h"
 #include "PasswordGenerator.h"
 #include "DisplayManager.h"
+#include "ManagementLink.h"
+#include "MlDsa.h"
 #include <Ed25519.h>
 #include <nvs_flash.h>
 #include <nvs.h>
@@ -24,6 +26,7 @@
 #include <esp_hmac.h>
 #include <esp_flash_encrypt.h>
 #include <esp_secure_boot.h>
+#include <esp_heap_caps.h>
 
 #define PBKDF2_ITERATIONS 10000
 #define HASH_SIZE 32
@@ -89,12 +92,21 @@ void initCrypto() {
 }
 
 void closeTunnel() {
+  if (terminalMutex != NULL) xSemaphoreTake(terminalMutex, portMAX_DELAY);
   encryptionActive = false;
   mbedtls_platform_zeroize(tunnelTxKey, sizeof(tunnelTxKey));
   mbedtls_platform_zeroize(tunnelRxKey, sizeof(tunnelRxKey));
   tunnelTxCounter = 0;
   tunnelRxCounter = 0;
   tunnelRxStarted = false;
+  if (terminalMutex != NULL) xSemaphoreGive(terminalMutex);
+}
+
+static void sendHandshakeLine(const String &line, bool openTunnel) {
+  if (terminalMutex != NULL) xSemaphoreTake(terminalMutex, portMAX_DELAY);
+  linkWrite(line);
+  if (openTunnel) encryptionActive = true;
+  if (terminalMutex != NULL) xSemaphoreGive(terminalMutex);
 }
 
 String encryptMsg(const String &plainText) {
@@ -221,7 +233,7 @@ String tunnelPairingCode(const uint8_t *identityPublic65) {
 bool processHandshake(const String &clientPubHex) {
   closeTunnel();
   if (clientPubHex.length() != 130) {
-    Serial.println("[ERR] ECDH_INVALID_KEY_LENGTH");
+    sendHandshakeLine("[ERR] ECDH_INVALID_KEY_LENGTH", false);
     return false;
   }
 
@@ -279,10 +291,9 @@ bool processHandshake(const String &clientPubHex) {
   } while (false);
 
   if (ok) {
-    Serial.println("DH_ACK:" + toHex(devicePub, 65) + ":" + toHex(identityPub, 65) + ":" + toHex(signature, 64));
-    encryptionActive = true;
+    sendHandshakeLine("DH_ACK:" + toHex(devicePub, 65) + ":" + toHex(identityPub, 65) + ":" + toHex(signature, 64), true);
   } else {
-    Serial.println("[ERR] ECDH_HANDSHAKE_FAILED");
+    sendHandshakeLine("[ERR] ECDH_HANDSHAKE_FAILED", false);
   }
 
   mbedtls_platform_zeroize(identitySecret, sizeof(identitySecret));
@@ -389,7 +400,7 @@ void SecureTerminal::flush() {
   buffer = "";
 
   if (encryptionActive)
-    Serial.println(encryptMsg(out));
+    linkWrite(encryptMsg(out));
   else
     Serial.print(out);
 }
@@ -422,18 +433,37 @@ String encryptStoragePayload(const String &plainText, const byte *key256, const 
   mbedtls_gcm_context gcm;
   mbedtls_gcm_init(&gcm);
 
-  mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key256, 256);
-
-  mbedtls_gcm_crypt_and_tag(
-      &gcm, MBEDTLS_GCM_ENCRYPT, len,
-      iv, sizeof(iv), (const byte *)aad.c_str(), aad.length(),
-      (const byte *)plainText.c_str(), cipher, sizeof(tag), tag);
+  int ret = mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key256, 256);
+  if (ret == 0) {
+    ret = mbedtls_gcm_crypt_and_tag(
+        &gcm, MBEDTLS_GCM_ENCRYPT, len,
+        iv, sizeof(iv), (const byte *)aad.c_str(), aad.length(),
+        (const byte *)plainText.c_str(), cipher, sizeof(tag), tag);
+  }
 
   mbedtls_gcm_free(&gcm);
 
-  String result = toHex(iv, 12) + ":" + toHex(cipher, len) + ":" + toHex(tag, 16);
+  const size_t expected = 2 * sizeof(iv) + 1 + 2 * len + 1 + 2 * sizeof(tag);
+  String result;
+  if (ret != 0 || !result.reserve(expected)) {
+    free(cipher);
+    return "";
+  }
+  result += toHex(iv, sizeof(iv));
+  result += ':';
+  for (size_t offset = 0; offset < len; offset += 32) {
+    result += toHex(cipher + offset, len - offset < 32 ? len - offset : 32);
+  }
+  result += ':';
+  result += toHex(tag, sizeof(tag));
   free(cipher);
+  if (result.length() != expected) return "";
   return result;
+}
+
+static byte hexPairValue(const char *pair) {
+  char text[3] = {pair[0], pair[1], 0};
+  return (byte)strtol(text, NULL, 16);
 }
 
 String decryptStoragePayload(const String &payload, const byte *key256, const String &aad) {
@@ -442,12 +472,11 @@ String decryptStoragePayload(const String &payload, const byte *key256, const St
   if (c1 == -1 || c2 == -1) return "";
 
   String ivHex = payload.substring(0, c1);
-  String cipherHex = payload.substring(c1 + 1, c2);
   String tagHex = payload.substring(c2 + 1);
 
   if (ivHex.length() != 24 || tagHex.length() != 32) return "";
 
-  size_t cipherLen = cipherHex.length() / 2;
+  size_t cipherLen = (size_t)(c2 - c1 - 1) / 2;
   if (cipherLen == 0) return "";
 
   byte iv[12];
@@ -464,7 +493,8 @@ String decryptStoragePayload(const String &payload, const byte *key256, const St
     return "";
   }
 
-  fromHex(cipherHex, cipher, cipherLen);
+  const char *cipherHex = payload.c_str() + c1 + 1;
+  for (size_t i = 0; i < cipherLen; i++) cipher[i] = hexPairValue(cipherHex + 2 * i);
 
   mbedtls_gcm_context gcm;
   mbedtls_gcm_init(&gcm);
@@ -484,6 +514,8 @@ String decryptStoragePayload(const String &payload, const byte *key256, const St
 
   plain[cipherLen] = '\0';
   String out = String((char *)plain);
+  if (out.length() != strlen((char *)plain)) out = "";
+  mbedtls_platform_zeroize(plain, cipherLen + 1);
   free(plain);
   return out;
 }
@@ -687,6 +719,45 @@ bool generateRsa2048KeyPair(String& privateKeyHexOut, uint8_t* nOut, size_t* nLe
     return true;
 }
 
+struct MlDsaSizes {
+    size_t publicKey;
+    size_t secretKey;
+    size_t signature;
+};
+
+static MlDsaSizes mlDsaSizes(int algId) {
+    if (algId == -48) return {MLDSA44_PUBLICKEYBYTES, MLDSA44_SECRETKEYBYTES, MLDSA44_BYTES};
+    if (algId == -49) return {MLDSA65_PUBLICKEYBYTES, MLDSA65_SECRETKEYBYTES, MLDSA65_BYTES};
+    if (algId == -50) return {MLDSA87_PUBLICKEYBYTES, MLDSA87_SECRETKEYBYTES, MLDSA87_BYTES};
+    return {0, 0, 0};
+}
+
+static bool expandMlDsaSeed(int algId, const uint8_t* seed, uint8_t* pubKeyOut, uint8_t* privKeyOut);
+
+static uint8_t* loadMlDsaSecretKey(int algId, const String& privateKeyHex) {
+    MlDsaSizes sizes = mlDsaSizes(algId);
+    size_t storedLen = privateKeyHex.length() / 2;
+    if (sizes.secretKey == 0 || (storedLen != MLDSA_SEEDBYTES && storedLen != sizes.secretKey)) return nullptr;
+    uint8_t* secretKey = (uint8_t*)malloc(sizes.secretKey);
+    if (!secretKey) return nullptr;
+    if (storedLen == sizes.secretKey) {
+        fromHex(privateKeyHex, secretKey, sizes.secretKey);
+        return secretKey;
+    }
+    uint8_t seed[MLDSA_SEEDBYTES];
+    uint8_t* publicKey = (uint8_t*)malloc(sizes.publicKey);
+    fromHex(privateKeyHex, seed, sizeof(seed));
+    bool ok = publicKey && expandMlDsaSeed(algId, seed, publicKey, secretKey);
+    mbedtls_platform_zeroize(seed, sizeof(seed));
+    free(publicKey);
+    if (!ok) {
+        mbedtls_platform_zeroize(secretKey, sizes.secretKey);
+        free(secretKey);
+        return nullptr;
+    }
+    return secretKey;
+}
+
 bool generateAlgSignature(int algId, const String& privateKeyHex, const uint8_t* msg, size_t msgLen, uint8_t** sigOut, size_t* sigLen) {
     if (algId == -7) { 
         uint8_t hash[32];
@@ -735,21 +806,16 @@ bool generateAlgSignature(int algId, const String& privateKeyHex, const uint8_t*
         return (ret == 0);
     }
     else if (algId == -48 || algId == -49 || algId == -50) {
-        size_t keyLen = privateKeyHex.length() / 2;
-        uint8_t* privBin = (uint8_t*)malloc(keyLen);
+        uint8_t* privBin = loadMlDsaSecretKey(algId, privateKeyHex);
         if (!privBin) return false;
-        fromHex(privateKeyHex, privBin, keyLen);
+        size_t keyLen = mlDsaSizes(algId).secretKey;
 
-        if (algId == -48) *sigLen = 2420;
-        else if (algId == -49) *sigLen = 3309;
-        else if (algId == -50) *sigLen = 4627;
-
+        *sigLen = mlDsaSizes(algId).signature;
         *sigOut = (uint8_t*)malloc(*sigLen);
-        if (!*sigOut) { free(privBin); return false; }
-
-        bool success = mldsa_sign(algId, *sigOut, sigLen, msg, msgLen, privBin);
-        memset(privBin, 0, keyLen);
+        bool success = *sigOut && mldsa_sign(algId, *sigOut, sigLen, msg, msgLen, privBin);
+        mbedtls_platform_zeroize(privBin, keyLen);
         free(privBin);
+        if (!success && *sigOut) { free(*sigOut); *sigOut = nullptr; }
         return success;
     }
     return false;
@@ -919,23 +985,49 @@ void getFidoSecurityStatus(bool &flashEncryption, bool &secureBoot, bool &efuseH
     efuseHmacKey = fidoEfuseKeyAvailable();
 }
 
-extern "C" {
-    #include "api_mldsa44.h"
-    #include "api_mldsa65.h"
-    #include "api_mldsa87.h"
+int polkeyMldsaRandom(uint8_t *out, size_t length) {
+    esp_fill_random(out, length);
+    return 0;
 }
 
-bool generateMlDsaKeyPair(int algId, uint8_t* privKeyOut, uint8_t* pubKeyOut) {
-    if (algId == -48) return PQCLEAN_MLDSA44_CLEAN_crypto_sign_keypair(pubKeyOut, privKeyOut) == 0;
-    if (algId == -49) return PQCLEAN_MLDSA65_CLEAN_crypto_sign_keypair(pubKeyOut, privKeyOut) == 0;
-    if (algId == -50) return PQCLEAN_MLDSA87_CLEAN_crypto_sign_keypair(pubKeyOut, privKeyOut) == 0;
+void *polkeyMldsaAlloc(size_t length) {
+    return heap_caps_aligned_alloc(32, length, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+void polkeyMldsaFree(void *block) {
+    heap_caps_free(block);
+}
+
+static bool expandMlDsaSeed(int algId, const uint8_t* seed, uint8_t* pubKeyOut, uint8_t* privKeyOut) {
+    if (algId == -48) return mldsa44_keypair_internal(pubKeyOut, privKeyOut, seed) == 0;
+    if (algId == -49) return mldsa65_keypair_internal(pubKeyOut, privKeyOut, seed) == 0;
+    if (algId == -50) return mldsa87_keypair_internal(pubKeyOut, privKeyOut, seed) == 0;
     return false;
 }
 
+bool generateMlDsaKeyPair(int algId, uint8_t* seedOut, uint8_t* pubKeyOut) {
+    uint8_t* secretKey = (uint8_t*)malloc(mlDsaSizes(algId).secretKey);
+    if (!secretKey) return false;
+    esp_fill_random(seedOut, MLDSA_SEEDBYTES);
+    bool ok = expandMlDsaSeed(algId, seedOut, pubKeyOut, secretKey);
+    mbedtls_platform_zeroize(secretKey, mlDsaSizes(algId).secretKey);
+    free(secretKey);
+    return ok;
+}
+
 bool mldsa_sign(int algId, uint8_t* sigOut, size_t* sigLen, const uint8_t* hash, size_t hashLen, const uint8_t* privKey) {
-    if (algId == -48) return PQCLEAN_MLDSA44_CLEAN_crypto_sign_signature(sigOut, sigLen, hash, hashLen, privKey) == 0;
-    if (algId == -49) return PQCLEAN_MLDSA65_CLEAN_crypto_sign_signature(sigOut, sigLen, hash, hashLen, privKey) == 0;
-    if (algId == -50) return PQCLEAN_MLDSA87_CLEAN_crypto_sign_signature(sigOut, sigLen, hash, hashLen, privKey) == 0;
+    if (algId == -48) {
+        *sigLen = MLDSA44_BYTES;
+        return mldsa44_signature(sigOut, hash, hashLen, nullptr, 0, privKey) == 0;
+    }
+    if (algId == -49) {
+        *sigLen = MLDSA65_BYTES;
+        return mldsa65_signature(sigOut, hash, hashLen, nullptr, 0, privKey) == 0;
+    }
+    if (algId == -50) {
+        *sigLen = MLDSA87_BYTES;
+        return mldsa87_signature(sigOut, hash, hashLen, nullptr, 0, privKey) == 0;
+    }
     return false;
 }
 

@@ -218,6 +218,70 @@ static void test_passkey_multi_record_operations() {
     EXPECT(listed);
 }
 
+static void test_passkey_rewrite_survives_failed_writes() {
+    std::vector<std::string> keys;
+    for (int i = 0; i < 8; i++) {
+        std::string cid = "big" + std::to_string(i);
+        std::string priv = hexRepeat(i % 2 ? "5a" : "a5", 4896);
+        std::string rp = i < 3 ? "first.example" : "second.example";
+        EXPECT(savePk(cid.c_str(), rp.c_str(), "01", "name", priv.c_str(), -50));
+        keys.push_back(priv);
+    }
+    Bytes original = fsFile("/passkeys.bin");
+    EXPECT(original.size() > 8 * 19000);
+    for (long budget : {0L, 5L, 100L, 25000L, 90000L, (long)original.size() / 2}) {
+        host_limit_file_writes(budget);
+        EXPECT(!deletePasskeyRecord("big1"));
+        host_limit_file_writes(budget);
+        EXPECT(!deleteFidoWebsite("first.example"));
+        host_limit_file_writes(-1);
+        EXPECT(fsFile("/passkeys.bin") == original);
+        EXPECT(!fsHas("/passkeys.tmp"));
+    }
+    EXPECT(initStorage());
+    EXPECT(!isStorageTampered());
+    EXPECT(deletePasskeyRecord("big1"));
+    for (int i = 0; i < 8; i++) {
+        std::string cid = "big" + std::to_string(i);
+        Pk found = getPk(cid.c_str());
+        EXPECT(found.ok == (i != 1));
+        if (found.ok) EXPECT(found.priv == keys[i].c_str());
+    }
+    EXPECT(deleteFidoWebsite("second.example"));
+    EXPECT(getAllStoredCredentialIds().size() == 2);
+    EXPECT(initStorage());
+    EXPECT(!isStorageTampered());
+    EXPECT(getPk("big0").ok && getPk("big2").ok);
+}
+
+static void test_passkey_migration_survives_failed_writes() {
+    host_set_fido_source(FIDO_KEY_SRC_LEGACY_MAC);
+    std::string priv = hexRepeat("7b", 4896);
+    for (int i = 0; i < 4; i++) {
+        std::string cid = "old" + std::to_string(i);
+        EXPECT(savePk(cid.c_str(), "move.example", "01", "name", priv.c_str(), -50));
+    }
+    Bytes original = fsFile("/passkeys.bin");
+    host_set_fido_source(FIDO_KEY_SRC_NVS_SECRET);
+    for (long budget : {0L, 7L, 30000L, 70000L}) {
+        host_limit_file_writes(budget);
+        EXPECT(initStorage());
+        host_limit_file_writes(-1);
+        EXPECT(fsFile("/passkeys.bin") == original);
+        EXPECT(!fsHas("/passkeys.tmp"));
+        EXPECT(host_nvs().count("pk_aad") == 0);
+    }
+    EXPECT(initStorage());
+    EXPECT(!isStorageTampered());
+    EXPECT(fsFile("/passkeys.bin") != original);
+    EXPECT(host_nvs()["fido_ks"][0] == FIDO_KEY_SRC_NVS_SECRET);
+    for (int i = 0; i < 4; i++) {
+        std::string cid = "old" + std::to_string(i);
+        Pk found = getPk(cid.c_str());
+        EXPECT(found.ok && found.priv == priv.c_str());
+    }
+}
+
 static void test_passkey_truncation_sweep() {
     std::string p = hexRepeat("66", 32);
     savePk("cid-one", "one.example", "01", "first", p.c_str(), -7, 2, "aa", "bb");
@@ -1317,6 +1381,31 @@ static void test_every_write_path_survives_reboot() {
     host_set_fido_source(FIDO_KEY_SRC_NVS_SECRET);
 }
 
+static void test_purge_keeps_the_vault_usable() {
+    host_reset_environment();
+    storageMutex = (SemaphoreHandle_t)1;
+    std::string priv = hexRepeat("11", 32);
+    EXPECT(createPin("1234"));
+    deriveStorageKey("1234");
+    EXPECT(upgradeVaultKdf("1234"));
+    EXPECT(savePassword("a.com", "bob", "pw-one"));
+    EXPECT(saveTotpSecret("gh", "JBSWY3DPEHPK3PXP"));
+    EXPECT(savePk("aa11", "example.com", "0102", "alice", priv.c_str(), -7, 1, "", ""));
+    clearAllStoredPasswords();
+    expectClean();
+    EXPECT(getPasswordFromStorage("a.com", "bob") == "");
+    EXPECT(!getPk("aa11").ok);
+    EXPECT(getTotpSecret("gh") == "JBSWY3DPEHPK3PXP");
+    EXPECT(savePassword("c.com", "kim", "pw-new"));
+    EXPECT(getPasswordFromStorage("c.com", "kim") == "pw-new");
+    EXPECT(rekeyVaultForNewPin("567890"));
+    expectClean();
+    clearStorageKey();
+    deriveStorageKey("567890");
+    EXPECT(getPasswordFromStorage("c.com", "kim") == "pw-new");
+    EXPECT(getTotpSecret("gh") == "JBSWY3DPEHPK3PXP");
+}
+
 static void test_restored_old_files_are_detected() {
     const char *files[] = {"/passwords.json", "/totp.json", "/passkeys.bin", "/pin.txt", "/largeblob.bin", "/fido_min_pin.txt", "/fido_force_pin.txt"};
     std::string priv = hexRepeat("11", 32);
@@ -1490,6 +1579,21 @@ static void test_sign_counts_are_per_credential() {
     expectClean();
 }
 
+static void test_every_reset_forgets_wireless_pairings() {
+    for (int kind = 0; kind < 2; kind++) {
+        expectClean();
+        host_nvs()["ble_on"] = {1};
+        host_nvs()["ble_irk"] = Bytes(16, 7);
+        host_nvs()["ble_pair"] = {1};
+        host_nvs()["our_sec_1"] = Bytes(40, 9);
+        if (kind == 0) factoryResetSystem();
+        else resetFido2System();
+        EXPECT(!host_nvs().count("ble_on") && !host_nvs().count("ble_irk") && !host_nvs().count("ble_pair"));
+        EXPECT(!host_nvs().count("our_sec_1"));
+        EXPECT(host_nvs().count("seal_init") && host_nvs().count("sl_secret"));
+    }
+}
+
 static void test_pin_attempt_is_counted_before_it_is_checked() {
     expectClean();
     EXPECT(createPin("1234"));
@@ -1562,11 +1666,14 @@ int main() {
     RUN(test_factory_reset_clears_vault_salt);
     RUN(test_passkey_key_source_migration);
     RUN(test_passkey_migration_edge_cases);
+    RUN(test_passkey_rewrite_survives_failed_writes);
+    RUN(test_passkey_migration_survives_failed_writes);
     RUN(test_largeblob_and_resets);
     RUN(test_factory_reset_invalidates_credentials);
     RUN(test_base32_never_writes_past_capacity);
     RUN(test_totp_secret_length_is_limited);
     RUN(test_every_write_path_survives_reboot);
+    RUN(test_purge_keeps_the_vault_usable);
     RUN(test_restored_old_files_are_detected);
     RUN(test_interrupted_write_is_not_reported_as_tampering);
     RUN(test_planted_passkey_temp_file_is_ignored);
@@ -1575,6 +1682,7 @@ int main() {
     RUN(test_stateless_cred_protect_is_stored);
     RUN(test_sign_counts_are_per_credential);
     RUN(test_pin_attempt_is_counted_before_it_is_checked);
+    RUN(test_every_reset_forgets_wireless_pairings);
     printf("\n%d assertions passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

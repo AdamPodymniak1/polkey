@@ -90,6 +90,7 @@
         </div>
         <button id="disconnectBtn" style="display: none; background: #8b0000; border-color: #aa0000;">Lock & Close Vault</button>
         <button id="openDashboardBtn">Open Hardware Terminal</button>
+        <button id="openBluetoothBtn">Connect over Bluetooth (in terminal tab)</button>
     </div>
 
     <!-- TAB 2: Vault Dashboard -->
@@ -217,6 +218,19 @@
             <button id="btnRestoreBackup">Restore from File</button>
 
             <div id="backupStatus" class="info-status" style="text-align:left; height:auto; margin-top: 6px;"></div>
+        </div>
+
+        <div class="action-group">
+            <div class="action-title">
+                <span>Bluetooth</span>
+                <button id="btnBleStatus" class="icon-btn" style="font-size: 11px;" title="Refresh Status">🔄</button>
+            </div>
+            <div id="bleStatus" class="info-status" style="color: #bbb; text-align: left; height: auto; margin-bottom: 8px;">Status unknown.</div>
+            <div id="blePasskey" class="info-status" style="font: bold 18px monospace; color: #ffaa00; height: auto; margin-bottom: 8px;"></div>
+            <button id="btnBleEnable">Enable Bluetooth</button>
+            <button id="btnBlePair">Pair New Device</button>
+            <button id="btnBleForget">Forget All Devices</button>
+            <button id="btnBleDisable" class="danger-btn">Disable Bluetooth</button>
         </div>
 
         <div class="action-group">

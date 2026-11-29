@@ -21,5 +21,8 @@ tests/host/test_cbor_strict
 tests/host/test_ctap_validate
 tests/host/test_storage
 tests/host/test_security_logic
+tests/host/test_ble
+tests/host/test_link
+tests/host/test_mldsa
 tests/host/test_storage_legacy
 tests/host/legacy/

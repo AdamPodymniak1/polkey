@@ -30,8 +30,9 @@ static bool readPayloadString(File &file, uint16_t len, String &out) {
         return false;
     }
     out = String(buf);
+    bool copied = out.length() == strlen(buf);
     free(buf);
-    return true;
+    return copied;
 }
 
 struct PasskeyFrame {
@@ -40,18 +41,26 @@ struct PasskeyFrame {
     String cid;
     String rp;
     uint16_t payLen = 0;
+    bool outOfMemory = false;
 };
 
-static bool readFrameString(File &file, String &out) {
+static bool readFrameString(File &file, String &out, bool &outOfMemory) {
     out = "";
     uint16_t len;
     if (file.read((uint8_t*)&len, 2) != 2) return false;
     if ((size_t)len > (size_t)file.available()) return false;
     if (len == 0) return true;
     char* buf = (char*)calloc((size_t)len + 1, 1);
-    if (!buf) return false;
+    if (!buf) {
+        outOfMemory = true;
+        return false;
+    }
     bool ok = file.read((uint8_t*)buf, len) == (size_t)len;
     if (ok) out = String(buf);
+    if (ok && out.length() != strlen(buf)) {
+        outOfMemory = true;
+        ok = false;
+    }
     free(buf);
     return ok;
 }
@@ -59,8 +68,8 @@ static bool readFrameString(File &file, String &out) {
 static bool readPasskeyFrame(File &file, PasskeyFrame &f) {
     if (file.read(&f.status, 1) != 1) return false;
     if (file.read((uint8_t*)&f.algId, 4) != 4) return false;
-    if (!readFrameString(file, f.cid)) return false;
-    if (!readFrameString(file, f.rp)) return false;
+    if (!readFrameString(file, f.cid, f.outOfMemory)) return false;
+    if (!readFrameString(file, f.rp, f.outOfMemory)) return false;
     if (file.read((uint8_t*)&f.payLen, 2) != 2) return false;
     return (size_t)f.payLen <= (size_t)file.available();
 }
@@ -76,6 +85,27 @@ static void appendPasskeyFrame(std::vector<uint8_t> &out, uint8_t status, int32_
         out.insert(out.end(), lb, lb + 2);
         out.insert(out.end(), (const uint8_t *)f->c_str(), (const uint8_t *)f->c_str() + fl);
     }
+}
+
+static bool writePasskeyHeader(File &out, int32_t algId, const String &cid, const String &rp, uint16_t payLen) {
+    std::vector<uint8_t> header;
+    header.reserve(11 + cid.length() + rp.length());
+    appendPasskeyFrame(header, 1, algId, cid, rp, String());
+    header.resize(header.size() - 2);
+    header.push_back((uint8_t)(payLen & 0xFF));
+    header.push_back((uint8_t)(payLen >> 8));
+    return out.write(header.data(), header.size()) == header.size();
+}
+
+static bool copyFileBytes(File &from, File &to, size_t length) {
+    uint8_t chunk[256];
+    while (length > 0) {
+        size_t take = length < sizeof(chunk) ? length : sizeof(chunk);
+        if ((size_t)from.read(chunk, take) != take) return false;
+        if (to.write(chunk, take) != take) return false;
+        length -= take;
+    }
+    return true;
 }
 
 struct ProtectedFile {
@@ -192,12 +222,9 @@ bool isStorageTampered() {
     return storageTampered;
 }
 
-static bool replacePasskeyFile(const std::vector<uint8_t> &content) {
-    File tmp = SPIFFS.open("/passkeys.tmp", "w");
-    if (!tmp) return false;
-    size_t written = content.empty() ? 0 : tmp.write(content.data(), content.size());
+static bool commitPasskeyRewrite(File &tmp, bool complete) {
     tmp.close();
-    if (written != content.size()) {
+    if (!complete) {
         SPIFFS.remove("/passkeys.tmp");
         return false;
     }
@@ -205,6 +232,36 @@ static bool replacePasskeyFile(const std::vector<uint8_t> &content) {
     SPIFFS.remove("/passkeys.bin");
     SPIFFS.rename("/passkeys.tmp", "/passkeys.bin");
     return true;
+}
+
+template <typename Match>
+static bool removePasskeysLocked(Match matches, bool onlyIfRemoved = true) {
+    File file = SPIFFS.open("/passkeys.bin", "r");
+    if (!file) return false;
+    File tmp = SPIFFS.open("/passkeys.tmp", "w");
+    if (!tmp) {
+        file.close();
+        return false;
+    }
+
+    bool complete = true;
+    bool removed = false;
+    while (file.available()) {
+        PasskeyFrame f;
+        if (!readPasskeyFrame(file, f)) {
+            if (f.outOfMemory) complete = false;
+            break;
+        }
+        if (f.status == 1 && matches(f)) removed = true;
+        if (f.status != 1 || matches(f)) {
+            file.seek(f.payLen, SeekCur);
+        } else if (!writePasskeyHeader(tmp, f.algId, f.cid, f.rp, f.payLen) || !copyFileBytes(file, tmp, f.payLen)) {
+            complete = false;
+            break;
+        }
+    }
+    file.close();
+    return commitPasskeyRewrite(tmp, complete && (removed || !onlyIfRemoved));
 }
 
 static int hexNibble(char ch) {
@@ -681,9 +738,17 @@ static void migratePasskeyKeyLocked() {
 
     File file = SPIFFS.open("/passkeys.bin", "r");
     if (!file) return;
-    std::vector<uint8_t> out;
+    File out = SPIFFS.open("/passkeys.tmp", "w");
+    if (!out) {
+        file.close();
+        return;
+    }
+    auto keep = [&out](const PasskeyFrame &frame, const String &payload) {
+        return writePasskeyHeader(out, frame.algId, frame.cid, frame.rp, (uint16_t)payload.length()) &&
+               out.write((const uint8_t *)payload.c_str(), payload.length()) == payload.length();
+    };
     bool ok = true;
-    while (file.available()) {
+    while (ok && file.available()) {
         PasskeyFrame f;
         if (!readPasskeyFrame(file, f)) { ok = false; break; }
         String pay;
@@ -693,25 +758,25 @@ static void migratePasskeyKeyLocked() {
         String plain = decryptStoragePayload(pay, curKey, aad);
         if (plain.length() > 0) {
             secureWipe(plain);
-            appendPasskeyFrame(out, 1, f.algId, f.cid, f.rp, pay);
+            ok = keep(f, pay);
             continue;
         }
         plain = decryptStoragePayload(pay, prevKey, aad);
         if (plain.length() == 0 && bound != 1) plain = decryptStoragePayload(pay, curKey);
         if (plain.length() == 0 && bound != 1) plain = decryptStoragePayload(pay, prevKey);
         if (plain.length() == 0) {
-            appendPasskeyFrame(out, 1, f.algId, f.cid, f.rp, pay);
+            ok = keep(f, pay);
             continue;
         }
         String fresh = encryptStoragePayload(plain, curKey, aad);
         secureWipe(plain);
         if (fresh.length() == 0 || fresh.length() > 0xFFFF) { ok = false; break; }
-        appendPasskeyFrame(out, 1, f.algId, f.cid, f.rp, fresh);
+        ok = keep(f, fresh);
     }
     file.close();
     secureZero(prevKey, 32);
     secureZero(curKey, 32);
-    if (ok && replacePasskeyFile(out)) {
+    if (commitPasskeyRewrite(out, ok)) {
         nvsSetU8("fido_ks", (uint8_t)cur);
         nvsSetU8("pk_aad", 1);
     }
@@ -917,9 +982,27 @@ static void eraseDevicePasskeySecret() {
     nvs_close(h);
 }
 
+static void eraseWirelessState() {
+    nvs_handle_t h;
+    if (nvs_open("storage", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_key(h, "ble_on");
+        nvs_erase_key(h, "ble_irk");
+        nvs_erase_key(h, "ble_pair");
+        nvs_erase_key(h, "ble_fail");
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    if (nvs_open("nimble_bond", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_all(h);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
 static void rotateDeviceSecrets() {
     rotateStatelessMasterSecret();
     eraseDevicePasskeySecret();
+    eraseWirelessState();
 }
 
 static void resetProtectionStateLocked() {
@@ -1316,7 +1399,6 @@ void clearAllStoredPasswords() {
         }
     }
     xSemaphoreGive(storageMutex);
-    clearStorageKey();
     CommsManager::sendEvent("STORAGE", "PURGE_COMPLETE");
 }
 
@@ -1324,7 +1406,12 @@ bool savePasskeyRecord(const String &credentialIdHex, const String &rpId, const 
     byte fidoKey[32];
     getFidoHardwareKey(fidoKey);
     String rawPayload = buildPasskeyPayload(userIdHex, userName, privateKeyHex, credProtect, largeBlobKeyHex, credBlobHex);
-    String encryptedPayload = encryptStoragePayload(rawPayload, fidoKey, passkeyAad(credentialIdHex, rpId, (int32_t)algId));
+    size_t expectedLength = 8 + userIdHex.length() + 2 * userName.length() + privateKeyHex.length() +
+                            String(credProtect).length() + largeBlobKeyHex.length() + credBlobHex.length();
+    String encryptedPayload;
+    if (privateKeyHex.length() > 0 && rawPayload.length() == expectedLength) {
+        encryptedPayload = encryptStoragePayload(rawPayload, fidoKey, passkeyAad(credentialIdHex, rpId, (int32_t)algId));
+    }
     secureWipe(rawPayload);
 
     if (encryptedPayload == "") {
@@ -1338,10 +1425,6 @@ bool savePasskeyRecord(const String &credentialIdHex, const String &rpId, const 
         return false;
     }
 
-    std::vector<uint8_t> record;
-    record.reserve(11 + credentialIdHex.length() + rpId.length() + encryptedPayload.length());
-    appendPasskeyFrame(record, 1, (int32_t)algId, credentialIdHex, rpId, encryptedPayload);
-
     xSemaphoreTake(storageMutex, portMAX_DELAY);
     markWritingLocked("/passkeys.bin");
     File file = SPIFFS.open("/passkeys.bin", "a");
@@ -1351,11 +1434,13 @@ bool savePasskeyRecord(const String &credentialIdHex, const String &rpId, const 
         CommsManager::sendError("FIDO2", "FILE_CREATE_FAILED", "Failed to open passkeys file.");
         return false;
     }
-    size_t written = file.write(record.data(), record.size());
+    bool written = writePasskeyHeader(file, (int32_t)algId, credentialIdHex, rpId, (uint16_t)encryptedPayload.length()) &&
+                   file.write((const uint8_t *)encryptedPayload.c_str(), encryptedPayload.length()) == encryptedPayload.length();
     file.close();
     sealLocked("/passkeys.bin");
+    if (!written) removePasskeysLocked([](const PasskeyFrame &) { return false; }, false);
     xSemaphoreGive(storageMutex);
-    if (written != record.size()) {
+    if (!written) {
         CommsManager::sendError("FIDO2", "FILE_WRITE_FAILED", "Failed to write passkey record.");
         return false;
     }
@@ -1517,28 +1602,7 @@ void listFidoWebsites() {
 
 bool deleteFidoWebsite(const String &rpId) {
     xSemaphoreTake(storageMutex, portMAX_DELAY);
-    File file = SPIFFS.open("/passkeys.bin", "r");
-    if (!file) {
-        xSemaphoreGive(storageMutex);
-        return false;
-    }
-
-    std::vector<uint8_t> kept;
-    bool deletedAny = false;
-    while (file.available()) {
-        PasskeyFrame f;
-        if (!readPasskeyFrame(file, f)) break;
-        String pay;
-        if (!readPayloadString(file, f.payLen, pay)) break;
-        if (f.status == 1 && f.rp == rpId) {
-            deletedAny = true;
-        } else if (f.status == 1) {
-            appendPasskeyFrame(kept, 1, f.algId, f.cid, f.rp, pay);
-        }
-    }
-    file.close();
-
-    bool ok = deletedAny && replacePasskeyFile(kept);
+    bool ok = removePasskeysLocked([&rpId](const PasskeyFrame &f) { return f.rp == rpId; });
     xSemaphoreGive(storageMutex);
     return ok;
 }
@@ -2027,28 +2091,7 @@ std::vector<String> getAllStoredRpIds() {
 
 bool deletePasskeyRecord(const String &credentialIdHex) {
     xSemaphoreTake(storageMutex, portMAX_DELAY);
-    File file = SPIFFS.open("/passkeys.bin", "r");
-    if (!file) {
-        xSemaphoreGive(storageMutex);
-        return false;
-    }
-
-    std::vector<uint8_t> kept;
-    bool deleted = false;
-    while (file.available()) {
-        PasskeyFrame f;
-        if (!readPasskeyFrame(file, f)) break;
-        String pay;
-        if (!readPayloadString(file, f.payLen, pay)) break;
-        if (f.status == 1 && f.cid == credentialIdHex) {
-            deleted = true;
-        } else if (f.status == 1) {
-            appendPasskeyFrame(kept, 1, f.algId, f.cid, f.rp, pay);
-        }
-    }
-    file.close();
-
-    bool ok = deleted && replacePasskeyFile(kept);
+    bool ok = removePasskeysLocked([&credentialIdHex](const PasskeyFrame &f) { return f.cid == credentialIdHex; });
     xSemaphoreGive(storageMutex);
     return ok;
 }
