@@ -5,6 +5,7 @@ import 'package:universal_ble/universal_ble.dart';
 
 import '../platform/system_bridge.dart';
 import '../session/device_session.dart';
+import '../session/link_store.dart';
 import '../transport/ble_transport.dart';
 import '../transport/transport.dart';
 import '../transport/usb_transport.dart';
@@ -88,7 +89,7 @@ class _ConnectViewState extends State<ConnectView> {
     }
   }
 
-  Future<void> _connect(Future<LineTransport> Function() open) async {
+  Future<void> _connect(Future<LineTransport> Function() open, {SavedLink? remember}) async {
     if (_working) return;
     setState(() {
       _working = true;
@@ -98,6 +99,13 @@ class _ConnectViewState extends State<ConnectView> {
       await _stopScan();
       final transport = await SystemBridge.duringSystemDialog(open);
       await widget.session.attach(transport);
+      if (remember != null) {
+        try {
+          await LinkStore.save(remember);
+        } on Object {
+          return;
+        }
+      }
     } on Object catch (error) {
       if (mounted) setState(() => _error = '$error');
     } finally {
@@ -152,9 +160,11 @@ class _ConnectViewState extends State<ConnectView> {
                 title: Text(device.name?.isNotEmpty == true ? device.name! : 'Polkey'),
                 subtitle: Text(device.deviceId),
                 enabled: !_working,
-                onTap: () => _connect(() => BleTransport.connect(
-                    device.deviceId,
-                    device.name?.isNotEmpty == true ? device.name! : 'Polkey')),
+                onTap: () {
+                  final name = device.name?.isNotEmpty == true ? device.name! : 'Polkey';
+                  _connect(() => BleTransport.connect(device.deviceId, name),
+                      remember: SavedLink(device.deviceId, name));
+                },
               ),
           ],
         ),

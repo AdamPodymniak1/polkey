@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'autofill/autofill_screen.dart';
+import 'passkey/passkey_screen.dart';
 import 'session/device_session.dart';
 import 'session/lifecycle_lock.dart';
 import 'session/pin_store.dart';
@@ -17,6 +18,13 @@ void autofillMain() {
   WidgetsFlutterBinding.ensureInitialized();
   final session = DeviceSession(PreferencesPinStore());
   runApp(PolkeyApp(session: session, home: AutofillScreen(session: session)));
+}
+
+@pragma('vm:entry-point')
+void passkeyMain() {
+  WidgetsFlutterBinding.ensureInitialized();
+  final session = DeviceSession(PreferencesPinStore());
+  runApp(PolkeyApp(session: session, home: PasskeyScreen(session: session)));
 }
 
 class PolkeyApp extends StatelessWidget {

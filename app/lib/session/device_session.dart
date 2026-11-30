@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
@@ -9,6 +10,27 @@ import 'models.dart';
 import 'pin_store.dart';
 
 enum SessionPhase { disconnected, connecting, pairing, newPin, pin, ready }
+
+const int maxCtapRequest = 4096;
+const int _maxCtapResponse = 65536;
+
+const Map<String, String> _ctapFailures = {
+  'BUSY': 'The key is busy with another operation.',
+  'NOT_ALLOWED': 'The key does not allow this command over this connection.',
+  'TOO_LARGE': 'The request is too large for this connection.',
+  'BAD_REQUEST': 'The key rejected the request.',
+  'UNAVAILABLE': 'Passkeys are not available on this key.',
+};
+
+class _CtapCall {
+  _CtapCall(this.id, this.onKeepalive);
+  final int id;
+  final void Function(int status)? onKeepalive;
+  final Completer<Uint8List> reply = Completer<Uint8List>();
+  final BytesBuilder data = BytesBuilder();
+  int next = 0;
+  Timer? timer;
+}
 
 class DeviceSession extends ChangeNotifier {
   DeviceSession(
@@ -35,6 +57,8 @@ class DeviceSession extends ChangeNotifier {
   Timer? _handshakeTimer;
   Future<void> _sending = Future.value();
   bool _busy = false;
+  _CtapCall? _ctap;
+  int _ctapCounter = 0;
   int _generation = 0;
 
   SessionPhase phase = SessionPhase.disconnected;
@@ -61,6 +85,7 @@ class DeviceSession extends ChangeNotifier {
   bool get isBluetooth => _transport?.isBluetooth ?? false;
   String get deviceLabel => _transport?.label ?? '';
   bool get busy => _busy;
+  bool get connected => _tunnel != null;
 
   Future<void> attach(LineTransport transport) async {
     await detach();
@@ -103,6 +128,7 @@ class DeviceSession extends ChangeNotifier {
     if (transport == null) return;
     _generation++;
     _transport = null;
+    _finishCtap(error: 'The connection to the key was closed.');
     _handshakeTimer?.cancel();
     _handshake = null;
     _tunnel?.destroy();
@@ -147,6 +173,7 @@ class DeviceSession extends ChangeNotifier {
       final text = _tunnel?.open(line);
       if (text == null) return;
       final message = _parse(text);
+      if (message != null && _onCtap(message)) return;
       _record(text, message);
       if (message != null) _onMessage(message);
       return;
@@ -462,6 +489,80 @@ class DeviceSession extends ChangeNotifier {
       send({'cmd': 'SAVE_TOTP', 'name': name, 'secret': secret.replaceAll(RegExp(r'\s'), '')});
 
   Future<void> deleteTotp(String name) => send({'cmd': 'DELETE_TOTP', 'name': name});
+
+  Future<Uint8List> ctap(
+    Uint8List request, {
+    void Function(int status)? onKeepalive,
+    Duration timeout = const Duration(seconds: 120),
+  }) async {
+    if (_tunnel == null) throw const CommandException('The device is not connected.');
+    if (_ctap != null) throw const CommandException('Another operation is in progress.');
+    if (request.length > maxCtapRequest) {
+      throw CommandException(_ctapFailures['TOO_LARGE']!, 'TOO_LARGE');
+    }
+    final call = _CtapCall(++_ctapCounter, onKeepalive);
+    _ctap = call;
+    call.timer = Timer(timeout, () => _finishCtap(error: 'The key did not answer.'));
+    final result = call.reply.future;
+    result.ignore();
+    await send({'cmd': 'CTAP', 'id': call.id, 'data': base64.encode(request)});
+    return result;
+  }
+
+  Future<void> cancelCtap() async {
+    final call = _ctap;
+    if (call != null) await send({'cmd': 'CTAP_CANCEL', 'id': call.id});
+  }
+
+  void _finishCtap({Uint8List? response, String? error, String? code}) {
+    final call = _ctap;
+    if (call == null) return;
+    _ctap = null;
+    call.timer?.cancel();
+    if (response != null) {
+      call.reply.complete(response);
+    } else {
+      call.reply.completeError(CommandException(error!, code));
+    }
+  }
+
+  bool _onCtap(DeviceMessage message) {
+    if (_ctap != null &&
+        message.isError &&
+        const {'PIN_REQ', 'NEW_PIN_REQ', 'UNKNOWN_CMD'}.contains(message.code)) {
+      _finishCtap(error: 'The firmware of the key does not support passkeys over this connection.');
+      return true;
+    }
+    if (message.module != 'CTAP') return false;
+    if (message.isError) {
+      _finishCtap(error: _ctapFailures[message.code] ?? 'Error: ${message.code}', code: message.code);
+      return true;
+    }
+    final call = _ctap;
+    final data = message.data;
+    if (call == null || data['id'] != call.id) return true;
+    if (message.code == 'KEEPALIVE') {
+      final status = _integer(data['status']);
+      if (status != null) call.onKeepalive?.call(status);
+    } else if (message.code == 'RESPONSE') {
+      Uint8List? part;
+      try {
+        part = data['data'] is String ? base64.decode(data['data'] as String) : null;
+      } on FormatException {
+        part = null;
+      }
+      if (part == null || data['seq'] != call.next || call.data.length + part.length > _maxCtapResponse) {
+        _finishCtap(error: 'The answer of the key arrived damaged.');
+        return true;
+      }
+      call.next++;
+      call.data.add(part);
+      if (data['last'] == true) _finishCtap(response: call.data.takeBytes());
+    } else {
+      _finishCtap(error: _ctapFailures[message.code] ?? message.code, code: message.code);
+    }
+    return true;
+  }
 
   Future<DeviceMessage> _expect(
     bool Function(DeviceMessage) matches,

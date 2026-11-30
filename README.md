@@ -2,7 +2,7 @@
 
 > Swiss Knife for all your cybersecurity needs
 
-Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32-S3. It serves as a secure password vault, a FIDO2/WebAuthn authenticator (passes open-source FIDO2 compliance tests, not FIDO Certified), and a TOTP generator, over USB and optionally over Bluetooth LE, with a browser extension, an Android app and a desktop app for Windows and Linux. The extension and the desktop app can act as a passkey provider, so passkeys work over Bluetooth too. Featuring biometric authentication, True Random Number Generation (TRNG), AES-GCM encryption, and cutting-edge Post-Quantum Cryptography (ML-DSA), Polkey provides enterprise-grade security in a portable, self-contained hardware token.
+Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32-S3. It serves as a secure password vault, a FIDO2/WebAuthn authenticator (passes open-source FIDO2 compliance tests, not FIDO Certified), and a TOTP generator, over USB and optionally over Bluetooth LE, with a browser extension, an Android app and a desktop app for Windows and Linux. The extension, the desktop app and the Android app (on Android 14 or later) can act as a passkey provider, so passkeys work over Bluetooth too. Featuring biometric authentication, True Random Number Generation (TRNG), AES-GCM encryption, and cutting-edge Post-Quantum Cryptography (ML-DSA), Polkey provides enterprise-grade security in a portable, self-contained hardware token.
 
 ---
 
@@ -57,7 +57,7 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 
 * **FIDO2/U2F over BLE:** The CTAP 2.1 Bluetooth transport (service `0xFFFD`). LE Secure Connections with a passkey shown on the key, bonding, pairing only in a 60-second window, at most three paired devices, private addresses. Bluetooth is **off by default**.
 * **Password manager over BLE:** The same JSON protocol and encrypted tunnel as over USB, on a separate GATT service. One session at a time, USB takes priority. Factory reset, the first PIN and the FIDO reset work over USB only.
-* **Operating system support:** The password manager works over Bluetooth in the extension and the Android app. **Android 14 and Windows 11 do not offer Bluetooth security keys in their sign-in dialogs.** On a computer a passkey provider replaces them (below); on Android use USB for FIDO logins.
+* **Operating system support:** The password manager works over Bluetooth in the extension and the Android app. **Android 14 and Windows 11 do not offer Bluetooth security keys in their sign-in dialogs.** A passkey provider replaces them (below): the extension or the desktop app on a computer, the Android app on a phone with Android 14 or later. Without a provider, use USB for FIDO logins on Android.
 
 
 ### Passkeys over Bluetooth
@@ -69,6 +69,7 @@ Browsers and operating systems do not let programs use the key's FIDO Bluetooth 
 | Browser extension | websites in Chromium-based browsers; off by default |
 | Desktop app on Windows 11 | browsers and programs that use the Windows passkey dialog |
 | Desktop app on Linux | programs that support USB security keys, through a virtual key |
+| Android app on Android 14 or later | websites in trusted browsers on the phone, such as Chrome, Firefox, Brave and Edge |
 
 Signing in to the operating system itself is not supported. Any program that can open the key's serial port, or a paired Bluetooth device, can send these requests, so touch only for operations you started.
 
@@ -122,7 +123,7 @@ Signing in to the operating system itself is not supported. Any program that can
 5. **Bluetooth:** Set a PIN over USB, then enable Bluetooth in the extension or the app (the key restarts) and open pairing. Pair the phone or computer with the code shown on the OLED. On builds with a display you can also hold the button on **GPIO15** for 3 seconds and confirm with a touch. The serial commands are `BLE_STATUS`, `BLE_ENABLE`, `BLE_DISABLE`, `BLE_PAIR` and `BLE_FORGET`. Every reset removes the pairings and turns Bluetooth off.
 
 
-6. **Passkeys:** Turn the provider on in the extension popup (reload pages that were already open), connect in the terminal tab, then register or sign in on a website and choose **Use Polkey** in the window that opens. Browsers may list the key as an unknown Bluetooth device, because it advertises no name outside pairing. Connecting over Bluetooth can take from a few seconds to a few minutes with some adapters; the connection is retried automatically.
+6. **Passkeys:** Turn the provider on in the extension popup (reload pages that were already open), connect in the terminal tab, then register or sign in on a website and choose **Use Polkey** in the window that opens. Browsers may list the key as an unknown Bluetooth device, because it advertises no name outside pairing. Connecting over Bluetooth can take from a few seconds to a few minutes with some adapters; the connection is retried automatically. For passkeys on a phone see [Android App](#android-app).
 
 
 
@@ -178,7 +179,16 @@ flutter test
 flutter build apk --release
 ```
 
-The package is signed with the debug key of the build machine. FIDO logins on the phone are handled by Android itself, not by the app, and need the key on USB.
+The tests of the passkey provider use a software key in `tests/extension/` and need Node.js. The package is signed with the debug key of the build machine.
+
+**Passkeys on the phone (Android 14 or later).** The sign-in dialog of Android offers security keys over USB or NFC only, so the app registers as a passkey provider and carries CTAP2 through the encrypted tunnel, over Bluetooth or USB.
+
+1. Connect to the key in the app, compare the pairing code and sign in with the PIN.
+2. Open **Settings** in the app, choose **Passkey provider settings** and enable **Polkey** on the system screen. If the browser does not offer it, check which password and autofill service the browser uses.
+3. On a website start registration or sign-in and pick **Polkey security key** in the system dialog.
+4. The app connects to the last used key by itself, asks for the PIN or a fingerprint and for a touch on the key, and lets you choose the account.
+
+Only browsers on Google's list of trusted browsers are served; a copy of the list is built into the app. Other apps are not supported, because verifying that an app belongs to a website needs the Internet, and the app has no Internet permission. A key that has not been paired in the app is refused on the passkey screen.
 
 ---
 
@@ -409,6 +419,7 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 * [x] **Bluetooth LE:** FIDO2/U2F transport and the password manager channel.
 * [x] **Android App:** Vault, passkeys, TOTP, settings, backups and autofill over USB and Bluetooth.
 * [x] **Passkeys over Bluetooth on the computer:** CTAP2 through the encrypted tunnel, with a provider in the browser extension and a desktop app (Windows passkey plugin, Linux virtual security key).
+* [x] **Passkeys over Bluetooth on Android:** The app is an Android credential provider for trusted browsers.
 
 ## Pending Roadmap & Future Tasks
 
@@ -417,7 +428,7 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 * [x] **Rethinking communication with ESP32:** Adding better communication protocols (instead of simple text).
 * [x] **Custom PCB:** Design a custom Printed Circuit Board (PCB).
 * [ ] **Browser Extension Security:** Audit the browser extension pipeline against malicious script injections and clickjacking vectors.
-* [ ] **Passkeys over Bluetooth on Android:** The sign-in dialog offers security keys over USB or NFC only. An Android credential provider in the app could carry CTAP2 through the tunnel.
+* [ ] **Passkeys in native Android apps:** The provider serves browsers only; native apps need a check of their association with a website.
 * [ ] **Linux virtual key:** Check the desktop app with a real `/dev/uhid`.
 
 ---

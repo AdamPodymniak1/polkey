@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../platform/system_bridge.dart';
@@ -42,6 +43,7 @@ class _SettingsTabState extends State<SettingsTab> {
   bool _overwrite = false;
   double? _progress;
   bool _autofill = false;
+  PasskeyProviderState _passkeys = PasskeyProviderState.unsupported;
 
   DeviceSession get session => widget.session;
 
@@ -50,6 +52,44 @@ class _SettingsTabState extends State<SettingsTab> {
     super.initState();
     if (session.features.bluetooth) session.send({'cmd': 'BLE_STATUS'});
     _checkAutofill();
+    _checkPasskeys();
+  }
+
+  Future<void> _checkPasskeys() async {
+    PasskeyProviderState state;
+    try {
+      state = await SystemBridge.passkeyProviderState();
+    } on MissingPluginException {
+      return;
+    } on Object {
+      state = PasskeyProviderState.unknown;
+    }
+    if (mounted) setState(() => _passkeys = state);
+  }
+
+  Widget _passkeyCard() {
+    return SectionCard(title: 'Passkeys on this phone', children: [
+      Text(switch (_passkeys) {
+        PasskeyProviderState.enabled =>
+          'Polkey is an enabled passkey provider. Supported browsers can register and sign in '
+              'with the key over Bluetooth or USB.',
+        PasskeyProviderState.disabled =>
+          'Enable Polkey as a passkey provider to use the key for passkeys in supported browsers.',
+        _ => 'Make sure Polkey is enabled as a passkey provider in the system settings. This '
+            'phone does not tell the app whether it is.',
+      }),
+      const SizedBox(height: 8),
+      FilledButton.tonal(
+          onPressed: () async {
+            try {
+              await SystemBridge.openPasskeySettings();
+            } on Object catch (error) {
+              _report('$error');
+            }
+          },
+          child: const Text('Passkey provider settings')),
+      TextButton(onPressed: _checkPasskeys, child: const Text('Check again')),
+    ]);
   }
 
   Future<void> _checkAutofill() async {
@@ -127,6 +167,7 @@ class _SettingsTabState extends State<SettingsTab> {
     return ListView(
       padding: const EdgeInsets.symmetric(vertical: 6),
       children: [
+        if (_passkeys != PasskeyProviderState.unsupported) _passkeyCard(),
         SectionCard(title: 'Default algorithm', children: [
           DropdownButtonFormField<int>(
             initialValue: _algorithm,

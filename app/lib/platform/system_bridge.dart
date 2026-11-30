@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
+enum PasskeyProviderState { unsupported, enabled, disabled, unknown }
+
 class SystemBridge {
   static const MethodChannel _channel = MethodChannel('polkey/system');
 
@@ -31,4 +33,12 @@ class SystemBridge {
 
   static Future<void> openAutofillSettings() =>
       _channel.invokeMethod<void>('openAutofillSettings');
+
+  static Future<PasskeyProviderState> passkeyProviderState() async {
+    final name = await _channel.invokeMethod<String>('passkeyProviderState');
+    return PasskeyProviderState.values.asNameMap()[name] ?? PasskeyProviderState.unknown;
+  }
+
+  static Future<void> openPasskeySettings() =>
+      _channel.invokeMethod<void>('openPasskeySettings');
 }

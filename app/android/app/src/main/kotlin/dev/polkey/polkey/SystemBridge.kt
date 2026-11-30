@@ -5,8 +5,10 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.credentials.CredentialManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -72,7 +74,33 @@ class SystemBridge(private val activity: Activity, messenger: BinaryMessenger) :
                     result.error("system", "Autofill settings are not available", null)
                 }
             }
+            "passkeyProviderState" -> result.success(passkeyProviderState())
+            "openPasskeySettings" -> {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    result.error("system", "Passkey providers need Android 14", null)
+                    return
+                }
+                val intent = Intent(Settings.ACTION_CREDENTIAL_PROVIDER)
+                    .setData(Uri.parse("package:" + activity.packageName))
+                try {
+                    activity.startActivity(intent)
+                    result.success(null)
+                } catch (error: ActivityNotFoundException) {
+                    result.error("system", "Passkey provider settings are not available", null)
+                }
+            }
             else -> result.notImplemented()
+        }
+    }
+
+    private fun passkeyProviderState(): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return "unsupported"
+        val manager = activity.getSystemService(CredentialManager::class.java) ?: return "unsupported"
+        return try {
+            val component = ComponentName(activity, PolkeyCredentialService::class.java)
+            if (manager.isEnabledCredentialProviderService(component)) "enabled" else "disabled"
+        } catch (error: RuntimeException) {
+            "unknown"
         }
     }
 
