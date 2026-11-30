@@ -11,6 +11,7 @@ import '../session/models.dart';
 import '../transport/ble_transport.dart';
 import '../transport/transport.dart';
 import '../transport/usb_transport.dart';
+import '../ui/ascii_field.dart';
 import '../ui/common.dart';
 import '../ui/connect_view.dart';
 import '../webauthn/ctap.dart';
@@ -298,7 +299,45 @@ class _PasskeyScreenState extends State<PasskeyScreen> implements PasskeyUi {
           ),
       ];
     }
-    return [const LinearProgressIndicator(), const SizedBox(height: 12), Text(_status)];
+    return [
+      const LinearProgressIndicator(color: PolkeyColors.accent),
+      const SizedBox(height: 16),
+      Text(_status,
+          style: const TextStyle(fontWeight: FontWeight.w700, color: PolkeyColors.text))
+    ];
+  }
+
+  Widget _target(PasskeyContext request) {
+    final busy = _failure == null &&
+        _pinRequest == null &&
+        _accountRequest == null &&
+        (_connecting || (_running && session.connected));
+    return Container(
+      decoration: const BoxDecoration(
+          border: Border(bottom: BorderSide(color: PolkeyColors.line))),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(height: 56, child: ExcludeSemantics(child: AsciiField(busy: busy))),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 4, 24, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(request.rpId,
+                    style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 2),
+                Text(
+                    _creation != null
+                        ? '${request.origin}, account ${_creation!.userName}'
+                        : request.origin,
+                    style: const TextStyle(fontSize: 11, color: PolkeyColors.mute)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -307,7 +346,8 @@ class _PasskeyScreenState extends State<PasskeyScreen> implements PasskeyUi {
     final Widget body;
     if (_failure != null) {
       body = ListView(padding: const EdgeInsets.all(24), children: [
-        Text(_failure!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+        Text(_failure!,
+            style: const TextStyle(fontWeight: FontWeight.w700, color: PolkeyColors.bad)),
         const SizedBox(height: 16),
         if (request != null) FilledButton(onPressed: _retry, child: const Text('Try again')),
         TextButton(
@@ -330,7 +370,7 @@ class _PasskeyScreenState extends State<PasskeyScreen> implements PasskeyUi {
                 SizedBox(height: 16),
                 Text('Connecting to the key. This can take a while over Bluetooth.'),
               ]))
-          : ConnectView(session: session);
+          : ConnectView(session: session, masthead: false);
     } else {
       body = ListView(padding: const EdgeInsets.all(24), children: _operation());
     }
@@ -349,14 +389,7 @@ class _PasskeyScreenState extends State<PasskeyScreen> implements PasskeyUi {
         ),
         body: SafeArea(
           child: Column(children: [
-            if (request != null)
-              ListTile(
-                leading: const Icon(Icons.public),
-                title: Text(request.rpId),
-                subtitle: Text(_creation != null
-                    ? '${request.origin}, account ${_creation!.userName}'
-                    : request.origin),
-              ),
+            if (request != null) _target(request),
             Expanded(child: body),
           ]),
         ),

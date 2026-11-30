@@ -1,44 +1,45 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8">
-    <title>SWISS SEC</title>
-    <style>
-        body { font-family: sans-serif; margin: 10px; background: #121212; color: #e0e0e0; width: 450px; }
-        #terminal { 
-            white-space: pre-wrap; 
-            height: 300px; 
-            border: 1px solid #444; 
-            overflow-y: auto;
-            padding: 10px;
-            background: #1e1e1e;
-            color: #00ff00;
-            font-family: monospace;
-            margin-bottom: 10px;
-        }
-        input { width: 330px; padding: 8px; background: #222; color: #fff; border: 1px solid #444; }
-        button { padding: 8px 15px; cursor: pointer; background: #333; color: #fff; border: 1px solid #555; }
-        button:disabled { opacity: 0.5; cursor: not-allowed; }
-        .status-bar { margin-bottom: 10px; }
-    </style>
+    <title>Polkey terminal</title>
+    <link rel="stylesheet" href="ui/theme.css">
+    <link rel="stylesheet" href="dashboard.css">
 </head>
 <body>
-    <h2>SWISS SEC</h2>
-    <div class="status-bar">
-        <button id="connectBtn">Connect over USB</button>
-        <button id="bluetoothBtn">Connect over Bluetooth</button>
-    </div>
-    <div id="pairingPanel" style="display: none; border: 1px solid #ffaa00; padding: 10px; margin-bottom: 10px;">
-        <div id="pairingMessage"></div>
-        <div id="pairingCode" style="font: bold 24px monospace; color: #ffaa00; margin: 8px 0;"></div>
-        <button id="pairingConfirm">Codes match, pair</button>
-        <button id="pairingReject">Cancel</button>
-    </div>
-    <div id="terminal"></div>
-    <input type="password" id="input" placeholder="Type command..." autocomplete="off" disabled>
-    <button id="sendBtn" disabled>Send</button>
+    <header class="masthead">
+        <canvas data-ascii id="field" aria-hidden="true"></canvas>
+        <div class="masthead-title">
+            <h1 class="wordmark">polkey</h1>
+            <div class="kicker">hardware terminal</div>
+        </div>
+    </header>
+
+    <main>
+        <div id="linkState" class="status">Not connected</div>
+        <div class="connect-bar">
+            <button id="connectBtn">Connect over USB</button>
+            <button id="bluetoothBtn">Connect over Bluetooth</button>
+        </div>
+        <section id="chooserPanel" class="panel alert reveal" style="display: none;">
+            <p id="chooserText" class="note"></p>
+            <button id="chooserBtn" class="primary">Choose the key</button>
+        </section>
+        <section id="pairingPanel" class="panel alert reveal" style="display: none;">
+            <div id="pairingMessage"></div>
+            <div id="pairingCode"></div>
+            <button id="pairingConfirm" class="primary">Codes match, pair</button>
+            <button id="pairingReject">Cancel</button>
+        </section>
+        <div id="terminal"></div>
+        <div class="prompt">
+            <input type="password" id="input" placeholder="Type command..." autocomplete="off" disabled>
+            <button id="sendBtn" class="primary" disabled>Send</button>
+        </div>
+    </main>
 
     <script src="security.js"></script>
+    <script src="ui/ascii.js"></script>
     <script src="bluetooth.js"></script>
     <script src="ctap-link.js"></script>
     <script src="dashboard.js"></script>

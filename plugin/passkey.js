@@ -15,6 +15,10 @@
         element("status").textContent = text;
     }
 
+    function busy(active) {
+        element("field").dataset.busy = String(active);
+    }
+
     function toBase64(bytes) {
         let binary = "";
         for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -121,12 +125,14 @@
         if (running) return;
         running = new AbortController();
         show("use", false);
+        busy(true);
         try {
             await waitForKey(running.signal);
             const client = PolkeyCtap.create(transport);
             const result = await PolkeyProvider.run(request.kind, client, prepared, ui, running.signal);
             await finish({ result });
         } catch (error) {
+            busy(false);
             show("pinForm", false);
             show("accounts", false);
             show("connect", false);

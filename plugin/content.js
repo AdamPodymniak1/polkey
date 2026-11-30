@@ -30,10 +30,10 @@
 
     if (message.type === "ASK_LOGIN_THEN_ACTION") {
       if (!page) {
-        alert("ESP32 Hardware Vault\n\nPasswords can only be used on HTTPS pages.");
+        alert("Polkey\n\nPasswords can only be used on HTTPS pages.");
         return;
       }
-      const userLogin = prompt(`ESP32 Hardware Vault\n\nEnter the login/username you use for ${page.site}:`);
+      const userLogin = prompt(`Polkey\n\nEnter the login/username you use for ${page.site}:`);
       if (userLogin !== null && userLogin.trim() !== "") {
         chrome.runtime.sendMessage({
           target: "dashboard",

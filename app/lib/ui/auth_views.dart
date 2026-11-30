@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../session/device_session.dart';
+import 'ascii_field.dart';
 import 'common.dart';
 
 class PairingView extends StatelessWidget {
@@ -10,25 +11,33 @@ class PairingView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListView(
-      padding: const EdgeInsets.all(24),
       children: [
-        Text(
-          session.identityChanged
-              ? 'WARNING: this is not the device paired before. This is expected only after a '
-                  'factory reset or with a different device. Compare the code with the one on '
-                  'the device screen.'
-              : 'New device. Compare this code with the one on the device screen before pairing.',
+        const Masthead(busy: true, kicker: 'pairing'),
+        Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                session.identityChanged
+                    ? 'WARNING: this is not the device paired before. This is expected only after '
+                        'a factory reset or with a different device. Compare the code with the '
+                        'one on the device screen.'
+                    : 'New device. Compare this code with the one on the device screen before '
+                        'pairing.',
+                style: TextStyle(
+                    color: session.identityChanged ? PolkeyColors.bad : PolkeyColors.soft),
+              ),
+              const SizedBox(height: 24),
+              PairingCode(session.pairingCode ?? ''),
+              const SizedBox(height: 24),
+              FilledButton(
+                  onPressed: session.confirmPairing, child: const Text('Codes match, pair')),
+              const SizedBox(height: 4),
+              TextButton(onPressed: session.rejectPairing, child: const Text('Cancel')),
+            ],
+          ),
         ),
-        const SizedBox(height: 24),
-        Center(
-          child: Text(session.pairingCode ?? '',
-              style: const TextStyle(
-                  fontFamily: 'monospace', fontSize: 34, fontWeight: FontWeight.bold)),
-        ),
-        const SizedBox(height: 24),
-        FilledButton(
-            onPressed: session.confirmPairing, child: const Text('Codes match, pair')),
-        TextButton(onPressed: session.rejectPairing, child: const Text('Cancel')),
       ],
     );
   }
@@ -77,6 +86,8 @@ class _PinViewState extends State<PinView> {
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
+        const Padding(
+            padding: EdgeInsets.only(bottom: 24), child: Masthead(kicker: 'locked')),
         if (session.storageTampered)
           const Padding(
             padding: EdgeInsets.only(bottom: 16),
@@ -84,10 +95,11 @@ class _PinViewState extends State<PinView> {
                 'possible (over USB).'),
           ),
         if (session.storageTampered && !session.isBluetooth)
-          FilledButton(
+          OutlinedButton(
+            style: dangerButtonStyle(),
             onPressed: () async {
               if (await confirmAction(context, 'Factory reset',
-                  'This wipes ALL data and fingerprints.', action: 'Wipe')) {
+                  'This wipes ALL data and fingerprints.', action: 'Wipe', danger: true)) {
                 await session.send({'cmd': 'FACTORY_RESET'});
               }
             },

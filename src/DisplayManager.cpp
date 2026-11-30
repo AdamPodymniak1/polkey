@@ -14,6 +14,14 @@ static unsigned long animStartMs = 0;
 static bool isEssential = false;
 static TaskHandle_t displayTaskHandle = NULL;
 
+static const int DISPLAY_WIDTH = 128;
+static const unsigned long ENTER_MS = 180;
+#ifdef BUILD_BANNER
+static const int HEADER_RIGHT = 108;
+#else
+static const int HEADER_RIGHT = DISPLAY_WIDTH;
+#endif
+
 static void drawBuildBanner() {
 #ifdef BUILD_BANNER
     u8g2.setFont(u8g2_font_micro_tr);
@@ -21,10 +29,71 @@ static void drawBuildBanner() {
 #endif
 }
 
+static int scrollOffset(int width, int space, unsigned long elapsed) {
+    if (width <= space) return 0;
+    int maxScroll = width - space;
+    unsigned long speed = 25;
+    unsigned long scrollDuration = maxScroll * speed;
+    unsigned long pauseStart = 400;
+    unsigned long pauseEnd = 500;
+    unsigned long cycle = pauseStart + scrollDuration + pauseEnd + scrollDuration;
+    unsigned long t = elapsed % cycle;
+
+    if (t < pauseStart) return 0;
+    if (t < pauseStart + scrollDuration) return -((int)(t - pauseStart) / (int)speed);
+    if (t < pauseStart + scrollDuration + pauseEnd) return -maxScroll;
+    return -maxScroll + ((int)(t - (pauseStart + scrollDuration + pauseEnd)) / (int)speed);
+}
+
+static int enterShift(unsigned long elapsed) {
+    if (elapsed >= ENTER_MS) return 0;
+    long left = ENTER_MS - elapsed;
+    return (int)(left * left * DISPLAY_WIDTH / (long)(ENTER_MS * ENTER_MS));
+}
+
+static void drawTitledMessage(const String &title, const String &detail, unsigned long elapsed) {
+    const int titleLeft = 7;
+    int shift = enterShift(elapsed);
+
+    u8g2.drawBox(0, 1, 3, 9);
+    u8g2.setFont(u8g2_font_6x10_tr);
+    int titleWidth = u8g2.getStrWidth(title.c_str());
+    u8g2.setClipWindow(titleLeft, 0, HEADER_RIGHT, 12);
+    u8g2.drawStr(titleLeft + scrollOffset(titleWidth, HEADER_RIGHT - titleLeft, elapsed), 9, title.c_str());
+    u8g2.setMaxClipWindow();
+
+    int rule = DISPLAY_WIDTH - shift;
+    if (rule > 4) {
+        u8g2.drawHLine(0, 13, rule - 4);
+        u8g2.drawBox(rule - 3, 12, 3, 3);
+    }
+
+    u8g2.setFont(u8g2_font_7x13B_tr);
+    int detailWidth = u8g2.getStrWidth(detail.c_str());
+    u8g2.drawStr(shift + scrollOffset(detailWidth, DISPLAY_WIDTH, elapsed), 28, detail.c_str());
+}
+
+static void drawSingleMessage(const String &text, unsigned long elapsed) {
+    int shift = enterShift(elapsed);
+    int arm = 10 - shift * 10 / DISPLAY_WIDTH;
+
+    u8g2.drawHLine(0, 0, arm + 1);
+    u8g2.drawVLine(0, 0, arm / 2 + 1);
+    u8g2.drawHLine(DISPLAY_WIDTH - 1 - arm, 31, arm + 1);
+    u8g2.drawVLine(DISPLAY_WIDTH - 1, 31 - arm / 2, arm / 2 + 1);
+
+    u8g2.setFont(u8g2_font_8x13B_tr);
+    int width = u8g2.getStrWidth(text.c_str());
+    if (width > DISPLAY_WIDTH) {
+        u8g2.setFont(u8g2_font_6x12_tr);
+        width = u8g2.getStrWidth(text.c_str());
+    }
+    int x = width <= DISPLAY_WIDTH ? (DISPLAY_WIDTH - width) / 2 : scrollOffset(width, DISPLAY_WIDTH, elapsed);
+    u8g2.drawStr(x + shift, 21, text.c_str());
+}
+
 // Continuous render loop for the OLED display.
 void displayRenderTask(void *pvParameters) {
-    const int DISPLAY_WIDTH = 128;
-    
     while (1) {
         xSemaphoreTake(displayMutex, portMAX_DELAY);
         
@@ -57,36 +126,12 @@ void displayRenderTask(void *pvParameters) {
             continue;
         }
         
-        u8g2.setFont(u8g2_font_ncenB08_tr);
-        int w1 = u8g2.getStrWidth(t1.c_str());
-        int w2 = u8g2.getStrWidth(t2.c_str());
-        
         unsigned long elapsedMs = millis() - startMs;
-        
-        auto getXOffset = [](int width, unsigned long elapsed) -> int {
-            if (width <= DISPLAY_WIDTH) return 0; 
-            int maxScroll = width - DISPLAY_WIDTH;
-            unsigned long speed = 25;       
-            unsigned long scrollDuration = maxScroll * speed;
-            unsigned long pauseStart = 400; 
-            unsigned long pauseEnd = 500;   
-            unsigned long cycle = pauseStart + scrollDuration + pauseEnd + scrollDuration;
-            unsigned long t = elapsed % cycle;
-
-            if (t < pauseStart) return 0;
-            if (t < pauseStart + scrollDuration) return -((int)(t - pauseStart) / (int)speed);
-            if (t < pauseStart + scrollDuration + pauseEnd) return -maxScroll;
-            return -maxScroll + ((int)(t - (pauseStart + scrollDuration + pauseEnd)) / (int)speed);
-        };
-
-        int x1 = getXOffset(w1, elapsedMs);
-        int x2 = getXOffset(w2, elapsedMs);
 
         u8g2.clearBuffer();
-        
-        // Draw primary text
-        if (t1.length() > 0) u8g2.drawStr(x1, 15, t1.c_str());
-        if (t2.length() > 0) u8g2.drawStr(x2, 28, t2.c_str());
+
+        if (t2.length() > 0) drawTitledMessage(t1, t2, elapsedMs);
+        else drawSingleMessage(t1, elapsedMs);
 
         drawBuildBanner();
         

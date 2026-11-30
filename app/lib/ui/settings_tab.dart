@@ -155,8 +155,8 @@ class _SettingsTabState extends State<SettingsTab> {
     }
   }
 
-  Future<void> _dangerous(String title, String text, String command) async {
-    if (await confirmAction(context, title, text, action: title)) {
+  Future<void> _dangerous(String title, String text, String command, {bool danger = true}) async {
+    if (await confirmAction(context, title, text, action: title, danger: danger)) {
       await session.send({'cmd': command});
     }
   }
@@ -200,13 +200,15 @@ class _SettingsTabState extends State<SettingsTab> {
                           : 'Enabled but not running.'),
               if (session.blePasskey != null)
                 Text('Pairing code: ${session.blePasskey}',
-                    style: const TextStyle(fontFamily: 'monospace', fontSize: 24)),
+                    style: const TextStyle(
+                      fontSize: 22, fontWeight: FontWeight.w700, color: PolkeyColors.accent)),
               const SizedBox(height: 8),
               Wrap(spacing: 8, runSpacing: 8, children: [
                 if (bluetooth?.enabled != true)
                   FilledButton.tonal(
                       onPressed: () => _dangerous('Enable',
-                          'Enable Bluetooth? The key restarts.', 'BLE_ENABLE'),
+                          'Enable Bluetooth? The key restarts.', 'BLE_ENABLE',
+                          danger: false),
                       child: const Text('Enable')),
                 if (bluetooth?.enabled == true) ...[
                   FilledButton.tonal(
@@ -214,9 +216,11 @@ class _SettingsTabState extends State<SettingsTab> {
                           'Pair',
                           'Open pairing for 60 seconds?'
                               '${session.isBluetooth ? ' This connection will be closed.' : ''}',
-                          'BLE_PAIR'),
+                          'BLE_PAIR',
+                          danger: false),
                       child: const Text('Pair new device')),
                   OutlinedButton(
+                      style: dangerButtonStyle(),
                       onPressed: () => _dangerous(
                           'Forget',
                           'Remove all Bluetooth pairings on the key?'
@@ -224,6 +228,7 @@ class _SettingsTabState extends State<SettingsTab> {
                           'BLE_FORGET'),
                       child: const Text('Forget all')),
                   OutlinedButton(
+                      style: dangerButtonStyle(),
                       onPressed: () => _dangerous(
                           'Disable',
                           'Disable Bluetooth and remove pairings? The key restarts.',
@@ -282,11 +287,13 @@ class _SettingsTabState extends State<SettingsTab> {
                 child: const Text('Enroll new fingerprint')),
           const SizedBox(height: 8),
           OutlinedButton(
+              style: dangerButtonStyle(),
               onPressed: () => _dangerous('Purge',
                   'Permanently purge the storage vault?', 'PURGE_STORAGE'),
               child: const Text('Purge password vault')),
           const SizedBox(height: 8),
           OutlinedButton(
+              style: dangerButtonStyle(),
               onPressed: session.isBluetooth
                   ? null
                   : () => _dangerous(

@@ -88,7 +88,7 @@ class AutofillActivity : FlutterActivity() {
             finish()
             return
         }
-        val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1)
+        val presentation = RemoteViews(packageName, R.layout.polkey_suggestion)
         presentation.setTextViewText(android.R.id.text1, login)
         val dataset = Dataset.Builder(presentation)
         for (id in ids(EXTRA_USERNAME_IDS)) dataset.setValue(id, AutofillValue.forText(login))

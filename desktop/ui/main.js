@@ -20,6 +20,11 @@
     let promptId = null;
     let infoFor = null;
 
+    function busyField() {
+        const prompting = !element("prompt").classList.contains("hidden");
+        element("field").dataset.busy = String(busy || prompting || pairingCode !== null);
+    }
+
     function fail(error) {
         element("error").textContent = error ? String(error) : "";
     }
@@ -27,6 +32,7 @@
     async function action(command, values) {
         if (busy) return;
         busy = true;
+        busyField();
         for (const button of document.querySelectorAll("#connectSection button, #providerSection button")) button.disabled = true;
         fail("");
         try {
@@ -35,6 +41,7 @@
             fail(error);
         }
         busy = false;
+        busyField();
         for (const button of document.querySelectorAll("#connectSection button, #providerSection button")) button.disabled = false;
         await refresh();
     }
@@ -92,6 +99,7 @@
         const connection = snapshot.connection;
         const state = connection ? connection.state : null;
         const transport = connection && connection.link === "bluetooth" ? "Bluetooth" : "USB";
+        element("status").dataset.tone = state === "ready" ? "ok" : state === "pairing" ? "warn" : state === "closed" ? "bad" : "";
         element("status").textContent = state === "ready" ? `Connected over ${transport}`
             : state === "pairing" ? "Waiting for pairing"
             : state === "closed" ? `Disconnected: ${connection.reason}`
@@ -107,6 +115,7 @@
                 ? "WARNING: this is not the key paired before. This is expected only after a factory reset or with a different key. Compare the code with the one on the key screen."
                 : "New key. Compare this code with the one on the key screen before pairing.";
         }
+        busyField();
         const texts = TEXTS[snapshot.provider.kind] || TEXTS.none;
         element("providerText").textContent = snapshot.provider.active ? texts.on : texts.off;
         show("providerStart", !snapshot.provider.active && snapshot.provider.kind !== "none");
@@ -122,6 +131,7 @@
         show("promptCancel", message.kind === "pin" || message.kind === "accounts");
         element("pin").value = "";
         element("accounts").textContent = "";
+        busyField();
         if (message.kind === "notice") element("promptText").textContent = message.text;
         if (message.kind === "pin") {
             element("promptText").textContent = `Enter the PIN (${message.retries} attempts left).`;
@@ -149,6 +159,7 @@
         show("accounts", false);
         show("promptCancel", false);
         element("pin").value = "";
+        busyField();
         invoke("answer_prompt", { id, answer: value }).catch(fail);
     }
 

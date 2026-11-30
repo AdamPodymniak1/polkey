@@ -9,11 +9,13 @@ import '../session/link_store.dart';
 import '../transport/ble_transport.dart';
 import '../transport/transport.dart';
 import '../transport/usb_transport.dart';
+import 'ascii_field.dart';
 import 'common.dart';
 
 class ConnectView extends StatefulWidget {
-  const ConnectView({super.key, required this.session});
+  const ConnectView({super.key, required this.session, this.masthead = true});
   final DeviceSession session;
+  final bool masthead;
 
   @override
   State<ConnectView> createState() => _ConnectViewState();
@@ -116,16 +118,15 @@ class _ConnectViewState extends State<ConnectView> {
   @override
   Widget build(BuildContext context) {
     final failure = _error ?? widget.session.failure;
+    final connecting = _working || widget.session.phase == SessionPhase.connecting;
     return ListView(
-      padding: const EdgeInsets.symmetric(vertical: 8),
+      padding: const EdgeInsets.only(bottom: 8),
       children: [
-        if (_working || widget.session.phase == SessionPhase.connecting)
-          const LinearProgressIndicator(),
+        if (widget.masthead) Masthead(busy: connecting || _scan != null),
+        if (connecting) const LinearProgressIndicator(color: PolkeyColors.accent),
+        const SizedBox(height: 6),
         if (failure != null)
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Text(failure, style: TextStyle(color: Theme.of(context).colorScheme.error)),
-          ),
+          AlertStrip(failure, icon: Icons.error_outline, color: PolkeyColors.bad),
         SectionCard(
           title: 'USB',
           trailing: IconButton(

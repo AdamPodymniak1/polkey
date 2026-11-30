@@ -38,7 +38,7 @@ class PolkeyAutofillService : AutofillService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) flags = flags or PendingIntent.FLAG_MUTABLE
         val sender = PendingIntent.getActivity(this, requests.incrementAndGet(), intent, flags).intentSender
 
-        val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1)
+        val presentation = RemoteViews(packageName, R.layout.polkey_suggestion)
         presentation.setTextViewText(android.R.id.text1, "Polkey: " + form.site)
         val dataset = Dataset.Builder(presentation)
         for (field in form.usernames + form.passwords) dataset.setValue(field.id, null)

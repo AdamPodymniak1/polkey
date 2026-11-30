@@ -49,7 +49,8 @@ class _VaultTabState extends State<VaultTab> {
 
   Future<void> _delete(PasswordEntry entry) async {
     if (await confirmAction(context, 'Delete',
-        "Permanently delete '${entry.site} (${entry.login})'?", action: 'Delete')) {
+        "Permanently delete '${entry.site} (${entry.login})'?",
+        action: 'Delete', danger: true)) {
       await session.deletePassword(entry);
     }
   }
@@ -70,7 +71,7 @@ class _VaultTabState extends State<VaultTab> {
         'Security warning',
         "Displaying passwords in plain text is dangerous. Anyone looking at the screen could "
             "read it. Show the password for '${entry.site} (${entry.login})'?",
-        action: 'Show')) {
+        action: 'Show', danger: true)) {
       return;
     }
     try {
@@ -87,7 +88,7 @@ class _VaultTabState extends State<VaultTab> {
 
   Future<void> _deletePasskey(String site) async {
     if (await confirmAction(context, 'Delete passkey',
-        "Permanently delete the passkeys for '$site'?", action: 'Delete')) {
+        "Permanently delete the passkeys for '$site'?", action: 'Delete', danger: true)) {
       await session.deletePasskey(site);
     }
   }
@@ -106,7 +107,10 @@ class _VaultTabState extends State<VaultTab> {
         children: [
           if (stats != null)
             SectionCard(title: 'Storage usage', children: [
-              LinearProgressIndicator(value: (stats.percent / 100).clamp(0, 1).toDouble()),
+              LinearProgressIndicator(
+                  minHeight: 8,
+                  color: PolkeyColors.accent,
+                  value: (stats.percent / 100).clamp(0, 1).toDouble()),
               const SizedBox(height: 8),
               Text('Used ${stats.percent}% (${stats.used ~/ 1024} KB), '
                   'free ${stats.free ~/ 1024} KB'),
@@ -163,7 +167,7 @@ class _VaultTabState extends State<VaultTab> {
                 Text('Discoverable credentials: ${session.passkeysUsed} used / '
                     '${session.passkeysFree} free'),
               const Text('Not included in encrypted backups, register a second key per site.',
-                  style: TextStyle(fontSize: 12)),
+                  style: TextStyle(fontSize: 11, color: PolkeyColors.mute)),
               if (session.passkeys.isEmpty)
                 const Padding(padding: EdgeInsets.all(12), child: Text('No items found.')),
               for (final site in session.passkeys)
@@ -224,7 +228,8 @@ class _RevealedPasswordState extends State<_RevealedPassword> {
     return AlertDialog(
       title: Text('${widget.entry.site} (${widget.entry.login})'),
       content: Text(widget.password,
-          style: const TextStyle(fontFamily: 'monospace', fontSize: 18)),
+          style: const TextStyle(
+              fontSize: 18, fontWeight: FontWeight.w700, color: PolkeyColors.accent)),
       actions: [
         TextButton(
           onPressed: () async {

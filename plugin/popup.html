@@ -1,252 +1,232 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8">
-    <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 10px; background: #121212; color: #e0e0e0; width: 340px; text-align: center; }
-        
-        .tab-bar { display: none; border-bottom: 1px solid #333; margin-bottom: 12px; }
-        .tab-btn { flex: 1; padding: 8px; background: #1a1a1a; color: #888; border: none; cursor: pointer; border-bottom: 2px solid transparent; font-weight: bold; }
-        .tab-btn.active { color: #fff; border-bottom: 2px solid #00ffff; background: #222; }
-        
-        .tab-content { display: none; text-align: left; }
-        .tab-content.active { display: block; }
-
-        button { padding: 8px 12px; cursor: pointer; background: #2a2a2a; color: #fff; border: 1px solid #444; width: 100%; margin-bottom: 8px; border-radius: 4px; font-weight: bold; transition: background 0.2s; }
-        button:hover { background: #3a3a3a; }
-        
-        #status { margin-bottom: 12px; font-weight: bold; padding: 10px; background: #1a1a1a; border: 1px solid #333; text-align: center; border-radius: 4px; }
-        input[type="text"], input[type="password"] { width: calc(100% - 16px); padding: 7px; margin-bottom: 8px; background: #222; color: #fff; border: 1px solid #444; box-sizing: border-box; border-radius: 4px; }
-        
-        .action-group { background: #181818; padding: 10px; border: 1px solid #2a2a2a; margin-bottom: 10px; border-radius: 6px; }
-        .action-title { font-size: 11px; font-weight: bold; color: #888; text-transform: uppercase; margin-bottom: 8px; border-bottom: 1px solid #2a2a2a; padding-bottom: 4px; display: flex; justify-content: space-between; align-items: center;}
-        
-        /* Add Password Form */
-        .add-row { display: flex; gap: 4px; margin-bottom: 8px; }
-        .add-row input { margin-bottom: 0; width: 100%; font-size: 11px; flex: 1; min-width: 0; }
-        .add-row button { margin-bottom: 0; width: 45px; background: #006666; border-color: #008888; padding: 6px; font-size: 11px; flex-shrink: 0; }
-        .add-row button:hover { background: #008888; }
-
-        /* Stats visual */
-        .progress-bg { background: #262626; border-radius: 4px; width: 100%; height: 10px; margin-bottom: 6px; overflow: hidden; }
-        .progress-fill { background: #00ffff; height: 100%; width: 0%; transition: width 0.3s ease; }
-        .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; font-size: 11px; color: #bbb; }
-        
-        /* Lists & Favicons */
-        .data-list { list-style: none; padding: 0; margin: 0; max-height: 200px; overflow-y: auto; font-size: 12px; background: #111; border: 1px solid #222; border-radius: 4px; }
-        .data-list li { padding: 6px 8px; border-bottom: 1px solid #222; display: flex; align-items: center; justify-content: space-between; }
-        .data-list li:last-child { border-bottom: none; }
-        
-        .item-label { display: flex; align-items: center; gap: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
-        .item-favicon { width: 16px; height: 16px; border-radius: 2px; flex-shrink: 0; background: #222; }
-        .item-letter { display: inline-flex; align-items: center; justify-content: center; font-size: 10px; font-weight: bold; color: #fff; }
-
-        .icon-btn { background: transparent; border: none; padding: 2px 4px; font-size: 13px; width: auto; margin: 0; color: #888; cursor: pointer; transition: transform 0.1s; }
-        .icon-btn:hover { background: transparent; transform: scale(1.15); }
-        .btn-del:hover { color: #ff4444; }
-
-        .empty-state { padding: 10px; text-align: center; color: #666; font-style: italic; }
-        .info-status { font-size: 11px; color: #00ffff; margin-top: 4px; text-align: center; height: 14px; }
-
-        /* TOTP Dynamic List & Smooth GPU Timer Bar */
-        .totp-item { display: flex; flex-direction: column; width: 100%; padding: 4px 0; }
-        .totp-header { display: flex; justify-content: space-between; align-items: center; width: 100%; margin-bottom: 6px; }
-        .totp-code { font-size: 16px; font-family: monospace; letter-spacing: 2px; color: #00ffff; font-weight: bold; }
-        .totp-timer-bg { background: #262626; height: 4px; width: 100%; border-radius: 2px; overflow: hidden; }
-        .totp-timer-fill { 
-            background: #00ffff; 
-            height: 100%; 
-            width: 100%;
-            transform-origin: left center;
-            transition: background-color 0.3s ease; 
-            will-change: transform; 
-        }
-
-        /* Diagnostic & Settings Visuals */
-        .danger-btn { background: #550000; border-color: #880000; color: #ffcccc; }
-        .danger-btn:hover { background: #770000; }
-        .diag-list { list-style: none; padding: 0; margin: 0; font-size: 11px; max-height: 120px; overflow-y: auto; background: #0a0a0a; border-radius: 4px; }
-        .diag-list li { padding: 4px 8px; border-bottom: 1px solid #1a1a1a; display: flex; align-items: center; gap: 6px; }
-        .diag-list li:last-child { border-bottom: none; }
-        .test-pass { color: #00ff00; }
-        .test-fail { color: #ff3333; }
-        select { width: 100%; padding: 7px; margin-bottom: 8px; background: #222; color: #fff; border: 1px solid #444; border-radius: 4px; font-size: 12px; }
-    </style>
+    <title>Polkey</title>
+    <link rel="stylesheet" href="ui/theme.css">
+    <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-    <div class="tab-bar" id="navTabs">
+    <header class="masthead">
+        <canvas data-ascii id="field" aria-hidden="true"></canvas>
+        <div class="masthead-title">
+            <h1 class="wordmark">polkey</h1>
+            <div class="kicker">hardware vault</div>
+        </div>
+    </header>
+
+    <nav class="tab-bar" id="navTabs">
         <button class="tab-btn active" data-tab="tab-status">Status</button>
         <button class="tab-btn" data-tab="tab-dashboard">Vault</button>
         <button class="tab-btn" data-tab="tab-totp">TOTP</button>
         <button class="tab-btn" data-tab="tab-settings">Settings</button>
-    </div>
+    </nav>
 
-    <!-- TAB 1: Status & Unlock -->
-    <div id="tab-status" class="tab-content active">
-        <div id="status">Checking connection...</div>
-        <div id="authSection" style="display: none;">
-            <input type="password" id="pinInput" placeholder="Enter PIN">
-            <button id="submitPinBtn">Submit PIN</button>
-        </div>
-        <button id="disconnectBtn" style="display: none; background: #8b0000; border-color: #aa0000;">Lock & Close Vault</button>
-        <button id="openDashboardBtn">Open Hardware Terminal</button>
-        <button id="openBluetoothBtn">Connect over Bluetooth (in terminal tab)</button>
-        <label style="display: flex; gap: 6px; align-items: center; font-size: 12px; color: #bbb; margin-top: 4px;">
-            <input type="checkbox" id="passkeyToggle">
-            Use Polkey for passkeys on websites
-        </label>
-    </div>
-
-    <!-- TAB 2: Vault Dashboard -->
-    <div id="tab-dashboard" class="tab-content">
-        <div class="action-group">
-            <div class="action-title"><span>Storage Usage</span></div>
-            <div id="statsVisual"><div class="empty-state">Loading stats...</div></div>
-        </div>
-
-        <div class="action-group">
-            <div class="action-title">
-                <span>Passwords</span>
-                <button id="btnListPass" class="icon-btn" style="font-size: 11px;" title="Refresh List">🔄</button>
+    <main>
+        <div id="tab-status" class="tab-content active">
+            <div id="status" class="status">Checking connection...</div>
+            <div id="authNotice" class="auth-notice" role="alert"></div>
+            <section id="pairingPanel" class="panel alert reveal" style="display: none;">
+                <p id="pairingMessage" class="note"></p>
+                <div id="pairingCode" class="pairing-code"></div>
+                <button id="pairingConfirm" class="primary">Codes match, pair</button>
+                <button id="pairingReject">Cancel</button>
+            </section>
+            <section id="tamperPanel" class="panel alert reveal" style="display: none;">
+                <p class="note">Storage was modified outside the device. Only a factory reset is possible, over USB.</p>
+                <button id="btnTamperReset" class="danger">Factory Reset (Wipe All)</button>
+            </section>
+            <div id="authSection" class="reveal" style="display: none;">
+                <input type="password" id="pinInput" placeholder="Enter PIN">
+                <input type="password" id="pinRepeat" placeholder="Repeat new PIN" style="display: none;">
+                <button id="submitPinBtn" class="primary">Submit PIN</button>
             </div>
-            <div class="add-row">
-                <input type="text" id="newPassName" placeholder="Site">
-                <input type="text" id="newPassLogin" placeholder="Login">
-                <input type="password" id="newPassValue" placeholder="Pass (opt)">
-                <button id="btnCreatePass">Add</button>
-            </div>
-            <div id="revealedPassCard" style="display: none; background: #261616; border: 1px solid #ff4444; border-radius: 4px; padding: 8px; margin-bottom: 8px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-                    <span style="font-size: 11px; font-weight: bold; color: #ff6666;">⚠️ Revealed Password</span>
-                    <button id="btnCloseRevealedPass" class="icon-btn" style="font-size: 11px;" title="Close / Hide">✖️</button>
-                </div>
-                <div id="revealedPassLabel" style="font-size: 11px; color: #ddd; margin-bottom: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"></div>
-                <div style="display: flex; gap: 4px; align-items: center;">
-                    <input type="text" id="revealedPassValue" readonly style="margin-bottom: 0; font-family: monospace; font-size: 12px; color: #00ffff; background: #181818; border: 1px solid #555; padding: 5px; flex: 1; border-radius: 3px;">
-                    <button id="btnCopyRevealedPass" class="icon-btn" style="width: auto; padding: 4px 8px; background: #333; border: 1px solid #555; border-radius: 3px; font-size: 12px;" title="Copy to clipboard">📋</button>
-                </div>
-            </div>
-            <ul id="passVisual" class="data-list"></ul>
-        </div>
-
-        <div class="action-group">
-            <div class="action-title">
-                <span>FIDO2 Passkeys</span>
-                <button id="btnListFido" class="icon-btn" style="font-size: 11px;" title="Refresh List">🔄</button>
-            </div>
-            <div id="fidoCapacity" class="info-status" style="color: #888; height: auto; margin-top: 0; margin-bottom: 6px;"></div>
-            <div class="info-status" style="color: #666; text-align: left; height: auto; margin-bottom: 6px; font-size: 10px;">
-                Not included in encrypted backups - register a 2nd key per site instead.
-            </div>
-            <ul id="fidoVisual" class="data-list"></ul>
-        </div>
-    </div>
-
-    <!-- TAB 3: TOTP Authenticator -->
-    <div id="tab-totp" class="tab-content">
-        <div class="action-group">
-            <div class="action-title">
-                <span>Authenticator Codes</span>
-                <button id="btnListTotp" class="icon-btn" style="font-size: 11px;" title="Refresh List">🔄</button>
-            </div>
-            <ul id="totpVisual" class="data-list">
-                <div class="empty-state">Syncing authenticators...</div>
-            </ul>
-        </div>
-
-        <div class="action-group">
-            <div class="action-title"><span>Add New Authenticator</span></div>
-            <div class="add-row">
-                <input type="text" id="totpAddName" placeholder="Account Name">
-                <input type="password" id="totpAddSecret" placeholder="Base32 Secret">
-                <button id="btnAddTotp">Save</button>
-            </div>
-        </div>
-    </div>
-
-    <!-- TAB 4: Settings & Diagnostics -->
-    <div id="tab-settings" class="tab-content">
-        <div class="action-group">
-            <div class="action-title"><span>Default Crypto Algorithm</span></div>
-            <div class="add-row">
-                <select id="cryptoSelect">
-                    <option value="-7">ES256 (P-256)</option>
-                    <option value="-8">EdDSA (Ed25519)</option>
-                    <option value="-257">RS256 (RSA)</option>
-                    <option value="-48">ML-DSA-44 (PQC)</option>
-                    <option value="-49">ML-DSA-65 (PQC)</option>
-                    <option value="-50">ML-DSA-87 (PQC)</option>
-                </select>
-                <button id="btnSetCrypto">Apply</button>
-            </div>
-        </div>
-
-        <div class="action-group">
-            <div class="action-title">
-                <span>System Diagnostics</span>
-                <button id="btnRunDiag" class="icon-btn" style="font-size: 11px;" title="Run Tests">▶️</button>
-            </div>
-            <ul id="diagVisual" class="diag-list">
-                <div class="empty-state">Ready to test.</div>
-            </ul>
-        </div>
-
-        <div class="action-group">
-            <div class="action-title"><span>Change PIN</span></div>
-            <div class="add-row">
-                <input type="password" id="currentPinInput" placeholder="Current PIN">
-                <input type="password" id="newPinInput" placeholder="New PIN">
-                <button id="btnChangePin">Update</button>
-            </div>
-        </div>
-
-        <div class="action-group">
-            <div class="action-title"><span>Backup &amp; Restore</span></div>
-            <div class="info-status" style="color: #ff8800; text-align: left; height: auto; line-height: 1.4; margin-bottom: 10px;">
-                ⚠️ FIDO2 passkeys are hardware-bound and are <strong>not</strong> included in backups -
-                that's what makes this a hardware key rather than a software one. Register a second
-                physical key with each site as your passkey backup instead of relying on restore.
-            </div>
-
-            <input type="password" id="backupPassphrase" placeholder="Backup passphrase (min 8 chars, not your PIN)">
-            <button id="btnSaveBackup">Save Encrypted Backup</button>
-
-            <div style="height: 1px; background: #2a2a2a; margin: 12px 0;"></div>
-
-            <input type="password" id="restorePassphrase" placeholder="Backup passphrase">
-            <input type="file" id="restoreFile" accept=".vbk,.txt" style="width: calc(100% - 16px); margin-bottom: 8px; font-size: 11px;">
-            <label style="display:flex; align-items:center; gap:6px; font-size: 11px; color:#bbb; margin-bottom:10px;">
-                <input type="checkbox" id="restoreOverwrite" style="width:auto; margin:0;">
-                Overwrite existing entries with the same site/login
+            <button id="connectUsbBtn" class="primary" style="display: none;">Connect over USB</button>
+            <button id="openBluetoothBtn" style="display: none;">Connect over Bluetooth</button>
+            <section id="linkHelp" class="panel alert reveal" style="display: none;">
+                <p id="linkHelpText" class="note"></p>
+                <button id="linkHelpFlags">Open Chrome flags</button>
+                <button id="linkHelpChooser">Choose the key</button>
+            </section>
+            <button id="disconnectBtn" class="danger" style="display: none;">Lock &amp; Close Vault</button>
+            <button id="openDashboardBtn">Open Hardware Terminal</button>
+            <label class="check passkey-switch">
+                <input type="checkbox" id="passkeyToggle">
+                Use Polkey for passkeys on websites
             </label>
-            <button id="btnRestoreBackup">Restore from File</button>
-
-            <div id="backupStatus" class="info-status" style="text-align:left; height:auto; margin-top: 6px;"></div>
         </div>
 
-        <div class="action-group">
-            <div class="action-title">
-                <span>Bluetooth</span>
-                <button id="btnBleStatus" class="icon-btn" style="font-size: 11px;" title="Refresh Status">🔄</button>
+        <div id="tab-dashboard" class="tab-content">
+            <section class="panel">
+                <div class="section-title"><span>Storage Usage</span></div>
+                <div id="statsVisual"><div class="empty-state">Loading stats...</div></div>
+            </section>
+
+            <section class="panel">
+                <div class="section-title">
+                    <span>Passwords</span>
+                    <button id="btnListPass" class="icon" title="Refresh List" aria-label="Refresh List" data-icon="refresh"></button>
+                </div>
+                <div id="pageStrip" class="page-strip" style="display: none;">
+                    <div class="ellipsis">This page: <strong id="pageSite"></strong></div>
+                    <button id="btnGeneratePage" class="compact">Generate &amp; fill</button>
+                </div>
+                <div class="field-grid">
+                    <input type="text" id="newPassName" placeholder="Site">
+                    <input type="text" id="newPassLogin" placeholder="Login">
+                    <input type="password" id="newPassValue" placeholder="Pass (opt)">
+                    <button id="btnCreatePass" class="primary">Add</button>
+                </div>
+                <div id="revealedPassCard" class="revealed reveal" style="display: none;">
+                    <div class="section-title">
+                        <span>Revealed Password</span>
+                        <button id="btnCloseRevealedPass" class="icon" title="Close / Hide" aria-label="Close / Hide" data-icon="close"></button>
+                    </div>
+                    <div id="revealedPassLabel" class="ellipsis"></div>
+                    <div class="row">
+                        <input type="text" id="revealedPassValue" readonly>
+                        <button id="btnCopyRevealedPass" class="icon" title="Copy to clipboard" aria-label="Copy to clipboard" data-icon="copy"></button>
+                    </div>
+                </div>
+                <ul id="passVisual" class="data-list"></ul>
+            </section>
+
+            <section class="panel">
+                <div class="section-title">
+                    <span>FIDO2 Passkeys</span>
+                    <button id="btnListFido" class="icon" title="Refresh List" aria-label="Refresh List" data-icon="refresh"></button>
+                </div>
+                <p id="fidoCapacity" class="note"></p>
+                <p class="note">Not included in encrypted backups - register a 2nd key per site instead.</p>
+                <ul id="fidoVisual" class="data-list"></ul>
+            </section>
+        </div>
+
+        <div id="tab-totp" class="tab-content">
+            <section class="panel">
+                <div class="section-title">
+                    <span>Authenticator Codes</span>
+                    <button id="btnListTotp" class="icon" title="Refresh List" aria-label="Refresh List" data-icon="refresh"></button>
+                </div>
+                <ul id="totpVisual" class="data-list tall">
+                    <li class="empty-state">Syncing authenticators...</li>
+                </ul>
+            </section>
+
+            <section class="panel">
+                <div class="section-title"><span>Add New Authenticator</span></div>
+                <div class="field-grid">
+                    <input type="text" id="totpAddName" placeholder="Account Name">
+                    <input type="password" id="totpAddSecret" placeholder="Base32 Secret">
+                    <button id="btnAddTotp" class="primary">Save</button>
+                </div>
+            </section>
+        </div>
+
+        <div id="tab-settings" class="tab-content">
+            <section class="panel">
+                <div class="section-title"><span>Default Crypto Algorithm</span></div>
+                <div class="row">
+                    <select id="cryptoSelect">
+                        <option value="-7">ES256 (P-256)</option>
+                        <option value="-8">EdDSA (Ed25519)</option>
+                        <option value="-257">RS256 (RSA)</option>
+                        <option value="-48">ML-DSA-44 (PQC)</option>
+                        <option value="-49">ML-DSA-65 (PQC)</option>
+                        <option value="-50">ML-DSA-87 (PQC)</option>
+                    </select>
+                    <button id="btnSetCrypto" class="compact">Apply</button>
+                </div>
+            </section>
+
+            <section class="panel">
+                <div class="section-title">
+                    <span>System Diagnostics</span>
+                    <button id="btnRunDiag" class="icon" title="Run Tests" aria-label="Run Tests" data-icon="play"></button>
+                </div>
+                <ul id="diagVisual" class="data-list">
+                    <li class="empty-state">Ready to test.</li>
+                </ul>
+            </section>
+
+            <section class="panel">
+                <div class="section-title"><span>Change PIN</span></div>
+                <div class="field-grid stack">
+                    <input type="password" id="currentPinInput" placeholder="Current PIN">
+                    <input type="password" id="newPinInput" placeholder="New PIN">
+                    <input type="password" id="repeatPinInput" placeholder="Repeat new PIN">
+                    <button id="btnChangePin" class="primary">Update</button>
+                </div>
+            </section>
+
+            <section class="panel">
+                <div class="section-title"><span>Backup &amp; Restore</span></div>
+                <p class="note warn">
+                    FIDO2 passkeys are hardware-bound and are <strong>not</strong> included in backups -
+                    that's what makes this a hardware key rather than a software one. Register a second
+                    physical key with each site as your passkey backup instead of relying on restore.
+                </p>
+
+                <input type="password" id="backupPassphrase" placeholder="Passphrase (8+ chars, not your PIN)">
+                <button id="btnSaveBackup">Save Encrypted Backup</button>
+
+                <hr>
+
+                <input type="password" id="restorePassphrase" placeholder="Backup passphrase">
+                <input type="file" id="restoreFile" accept=".vbk,.txt">
+                <label class="check">
+                    <input type="checkbox" id="restoreOverwrite">
+                    Overwrite existing entries with the same site/login
+                </label>
+                <button id="btnRestoreBackup">Restore from File</button>
+
+                <div id="backupStatus" class="note"></div>
+            </section>
+
+            <section class="panel">
+                <div class="section-title">
+                    <span>Bluetooth</span>
+                    <button id="btnBleStatus" class="icon" title="Refresh Status" aria-label="Refresh Status" data-icon="refresh"></button>
+                </div>
+                <p id="bleStatus" class="note">Status unknown.</p>
+                <div id="blePasskey" class="code"></div>
+                <button id="btnBleEnable">Enable Bluetooth</button>
+                <button id="btnBlePair">Pair New Device</button>
+                <button id="btnBleForget">Forget All Devices</button>
+                <button id="btnBleDisable" class="danger">Disable Bluetooth</button>
+            </section>
+
+            <section class="panel">
+                <div class="section-title">
+                    <span>Device Security</span>
+                    <button id="btnSecurity" class="icon" title="Refresh Security Status" aria-label="Refresh Security Status" data-icon="refresh"></button>
+                </div>
+                <div id="securityList"><p class="note">Status unknown.</p></div>
+            </section>
+
+            <section class="panel">
+                <div class="section-title"><span>Administration</span></div>
+                <button id="btnRegFinger">Enroll New Fingerprint</button>
+                <button id="btnWipePass" class="danger">Purge Password Vault</button>
+                <button id="btnFactoryReset" class="danger">Factory Reset (Wipe All)</button>
+            </section>
+        </div>
+
+        <div id="vaultMessage" class="toast" role="status"></div>
+    </main>
+
+    <dialog id="dialog">
+        <form method="dialog">
+            <p id="dialogText"></p>
+            <input type="password" id="dialogInput" autocomplete="off">
+            <div class="dialog-actions">
+                <button id="dialogOk" value="ok" class="primary">Continue</button>
+                <button id="dialogCancel" value="cancel">Cancel</button>
             </div>
-            <div id="bleStatus" class="info-status" style="color: #bbb; text-align: left; height: auto; margin-bottom: 8px;">Status unknown.</div>
-            <div id="blePasskey" class="info-status" style="font: bold 18px monospace; color: #ffaa00; height: auto; margin-bottom: 8px;"></div>
-            <button id="btnBleEnable">Enable Bluetooth</button>
-            <button id="btnBlePair">Pair New Device</button>
-            <button id="btnBleForget">Forget All Devices</button>
-            <button id="btnBleDisable" class="danger-btn">Disable Bluetooth</button>
-        </div>
-
-        <div class="action-group">
-            <div class="action-title"><span>Administration</span></div>
-            <button id="btnRegFinger">Enroll New Fingerprint</button>
-            <button id="btnWipePass" class="danger-btn">Purge Password Vault</button>
-            <button id="btnFactoryReset" class="danger-btn">Factory Reset (Wipe All)</button>
-        </div>
-    </div>
-
-    <div id="vaultMessage" class="info-status"></div>
+        </form>
+    </dialog>
     <script src="security.js"></script>
+    <script src="ui/ascii.js"></script>
     <script src="popup.js"></script>
 </body>
 </html>

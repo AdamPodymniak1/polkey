@@ -13,7 +13,11 @@
         "label": "main",
         "title": "Polkey",
         "width": 460,
-        "height": 640,
+        "height": 700,
+        "minWidth": 380,
+        "minHeight": 480,
+        "theme": "Dark",
+        "backgroundColor": "#08090c",
         "visible": false
       }
     ],

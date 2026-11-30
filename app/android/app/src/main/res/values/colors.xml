@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="polkey_background">#FF08090C</color>
+    <color name="polkey_surface">#FF0E1015</color>
+    <color name="polkey_text">#FFF2EDE4</color>
+    <color name="polkey_accent">#FFFF4D1C</color>
+</resources>

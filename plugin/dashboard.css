@@ -1,0 +1,77 @@
+body {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+}
+
+.masthead {
+    flex: none;
+    height: 120px;
+}
+
+main {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    width: 100%;
+    max-width: 860px;
+    min-height: 0;
+    margin: 0 auto;
+    padding: 16px;
+}
+
+main > * {
+    flex: none;
+}
+
+.connect-bar {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-bottom: 4px;
+}
+
+#pairingCode {
+    margin: 12px 0;
+    font-size: 32px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-align: center;
+    color: var(--accent);
+}
+
+#terminal {
+    flex: 1;
+    min-height: 220px;
+    margin-bottom: 8px;
+    padding: 12px;
+    overflow-y: auto;
+    border: 1px solid var(--line);
+    background: #050608;
+    color: var(--soft);
+    font-size: 12px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+#terminal:empty::before {
+    content: "> waiting for the key";
+    color: var(--mute);
+}
+
+.prompt {
+    display: flex;
+    gap: 8px;
+}
+
+.prompt input {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+}
+
+.prompt button {
+    width: 120px;
+    flex: none;
+    margin: 0;
+}

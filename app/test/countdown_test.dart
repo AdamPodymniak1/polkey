@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:polkey/ui/theme.dart';
 import 'package:polkey/ui/totp_tab.dart';
 
 void main() {
@@ -29,7 +30,7 @@ void main() {
     expect(bar().color, isNull);
     now = DateTime.fromMicrosecondsSinceEpoch(86000000, isUtc: true);
     await tester.pump(const Duration(milliseconds: 16));
-    expect(bar().color, Colors.redAccent);
+    expect(bar().color, PolkeyColors.accent);
     await tester.pumpWidget(const SizedBox());
   });
 }

@@ -101,13 +101,13 @@ class _HomeScreenState extends State<HomeScreen> {
       body: SafeArea(
         child: Column(
           children: [
-            if (session.touchPrompt != null)
-              Material(
-                color: Theme.of(context).colorScheme.tertiaryContainer,
-                child: ListTile(
-                    leading: const Icon(Icons.fingerprint), title: Text(session.touchPrompt!)),
+            if (session.touchPrompt != null) AlertStrip(session.touchPrompt!),
+            Expanded(
+              child: Reveal(
+                key: ValueKey((session.phase, ready ? selected : 0)),
+                child: body,
               ),
-            Expanded(child: body),
+            ),
           ],
         ),
       ),

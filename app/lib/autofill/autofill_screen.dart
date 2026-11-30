@@ -189,9 +189,7 @@ class _AutofillScreenState extends State<AutofillScreen> {
         ),
         body: SafeArea(
           child: Column(children: [
-            if (session.touchPrompt != null)
-              ListTile(
-                  leading: const Icon(Icons.fingerprint), title: Text(session.touchPrompt!)),
+            if (session.touchPrompt != null) AlertStrip(session.touchPrompt!),
             Expanded(child: body),
           ]),
         ),

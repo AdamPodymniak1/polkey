@@ -6,10 +6,13 @@ let localKeyPair = null;
 let sendQueue = Promise.resolve();
 const TUNNEL_LABEL = "polkey-tunnel-v2";
 const PENDING_FILL_MS = 30000;
+const KEY_VENDOR_ID = 0x303a;
 let isConnected = false;
 let authState = "UNKNOWN";
 let pendingAutoGenerate = null;
 let pendingGetPassword = null;
+let storageTampered = false;
+let returnTabId = null;
 const ctapLink = PolkeyCtapLink.create(
     (command) => sendSecure(command),
     (owner, status) => chrome.runtime.sendMessage({ target: "passkey", type: "CTAP_KEEPALIVE", requestId: owner, status }).catch(() => {})
@@ -45,9 +48,14 @@ function hexToBuffer(hex) {
     return bytes;
 }
 
+async function takeRequestedLink() {
+    const { requestedLink } = await chrome.storage.session.get("requestedLink");
+    if (requestedLink) await chrome.storage.session.remove("requestedLink");
+    return requestedLink || null;
+}
+
 window.addEventListener('DOMContentLoaded', async () => {
-    const ports = await navigator.serial.getPorts();
-    if (ports.length > 0) await connect();
+    if (!(await takeRequestedLink()) && (await keyPorts()).length > 0) await connect();
 
     navigator.serial.addEventListener('connect', async () => { if (!isConnected) await connect(); });
     navigator.serial.addEventListener('disconnect', async () => {
@@ -56,12 +64,14 @@ window.addEventListener('DOMContentLoaded', async () => {
 });
 
 connectBtn.onclick = async () => {
+    returnTabId = null;
     if (link && link.kind === "usb") return disconnect();
     if (link) await disconnect(false);
     await connect();
 };
 
 bluetoothBtn.onclick = async () => {
+    returnTabId = null;
     if (link && link.kind === "bluetooth") return disconnect(false);
     await connectBluetooth();
 };
@@ -71,11 +81,30 @@ function showConnected(kind) {
     bluetoothBtn.innerText = kind === "bluetooth" ? "Disconnect Bluetooth" : "Connect over Bluetooth";
     inputField.disabled = !kind;
     sendBtn.disabled = !kind;
+    if (kind) showChooser(null);
+    const state = document.getElementById('linkState');
+    state.textContent = kind ? `Link: ${kind === "usb" ? "USB" : "Bluetooth"}` : "Not connected";
+    state.dataset.tone = kind ? "ok" : "";
+}
+
+function showChooser(kind) {
+    const panel = document.getElementById('chooserPanel');
+    panel.style.display = kind ? 'block' : 'none';
+    panel.dataset.link = kind || "";
+    document.getElementById('chooserText').textContent = kind === "bluetooth"
+        ? "The browser opens its Bluetooth device list only after a click on this page."
+        : "The browser asks once for access to the USB port, and only after a click on this page.";
+}
+
+async function keyPorts() {
+    const ports = await navigator.serial.getPorts();
+    return ports.filter(port => port.getInfo().usbVendorId === KEY_VENDOR_ID);
 }
 
 async function openSerialLink() {
-    const ports = await navigator.serial.getPorts();
-    const port = ports.length > 0 ? ports[0] : await navigator.serial.requestPort();
+    const ports = await keyPorts();
+    const port = ports.length > 0 ? ports[0]
+        : await navigator.serial.requestPort({ filters: [{ usbVendorId: KEY_VENDOR_ID }] });
     await port.open({ baudRate: 115200 });
 
     const reader = port.readable.getReader();
@@ -143,7 +172,7 @@ async function connect() {
     }
 }
 
-async function connectBluetooth() {
+async function connectBluetooth(known) {
     if (connecting) return;
     if (!navigator.bluetooth) {
         terminal.innerText += "[System Error] This browser has no Web Bluetooth support.\n";
@@ -159,7 +188,8 @@ async function connectBluetooth() {
                 if (!opened || link !== opened) return;
                 terminal.innerText += "[System] Bluetooth connection lost.\n";
                 disconnect(false);
-            }
+            },
+            known
         );
         await startLink(opened);
     } catch (err) {
@@ -189,6 +219,7 @@ async function disconnect(closeWindow = true) {
     isConnected = false;
     tunnel = null;
     pendingPairing = null;
+    storageTampered = false;
     showPairingPanel(false);
     setAuthState("UNKNOWN");
     pendingAutoGenerate = null;
@@ -213,7 +244,8 @@ function processIncomingLine(text) {
     if (jsonMsg) {
         if (jsonMsg.type === "event") {
             if (jsonMsg.module === "SYS" && jsonMsg.event === "BOOT") {
-                if (jsonMsg.data && jsonMsg.data.storage_tampered) {
+                storageTampered = !!(jsonMsg.data && jsonMsg.data.storage_tampered);
+                if (storageTampered) {
                     terminal.innerText += "[System] Storage was modified outside the device. Only a factory reset is possible.\n";
                 }
                 setAuthState(jsonMsg.data && jsonMsg.data.pin_set ? "PIN_REQ" : "NEW_PIN_REQ");
@@ -531,6 +563,7 @@ async function requestPairing(candidate, code, identityChanged) {
     document.getElementById('pairingCode').innerText = code;
     showPairingPanel(true);
     setAuthState("PAIRING_REQ");
+    if (chrome.extension && chrome.extension.getViews({ type: "popup" }).length > 0) return;
     try {
         const tab = await chrome.tabs.getCurrent();
         if (tab) await chrome.tabs.update(tab.id, { active: true });
@@ -558,6 +591,11 @@ async function activateTunnel(candidate) {
     tunnel = candidate;
     terminal.innerText += "[System] Secure Tunnel Established.\n";
     await sendSecure({ cmd: "RESTART_SYSTEM" });
+    if (returnTabId !== null) {
+        const target = returnTabId;
+        returnTabId = null;
+        try { await chrome.tabs.update(target, { active: true }); } catch (e) {}
+    }
 }
 
 async function handleSerialLine(line) {
@@ -654,14 +692,17 @@ function describeRequester(sender) {
 }
 
 function handleContentRequest(message, sender) {
-    const requester = describeRequester(sender);
-    const login = typeof message.login === "string" ? message.login.trim() : "";
+    return startFill(message.type, describeRequester(sender), message.login);
+}
+
+function startFill(type, requester, rawLogin) {
+    const login = typeof rawLogin === "string" ? rawLogin.trim() : "";
     if (!requester || !login || !isConnected || authState !== "READY") return "ignored";
 
     const stale = (pending) => !pending || Date.now() - pending.requestedAt > PENDING_FILL_MS;
     requester.requestedAt = Date.now();
 
-    if (message.type === "GET_PASSWORD") {
+    if (type === "GET_PASSWORD") {
         if (!stale(pendingGetPassword)) return "busy";
         pendingGetPassword = { ...requester, login };
         sendSecure({ cmd: "GET_PASS", site: requester.site, login });
@@ -672,6 +713,75 @@ function handleContentRequest(message, sender) {
     }
     return "ok";
 }
+
+const POPUP_FILL_ACTIONS = { FILL_PASS: "GET_PASSWORD", GENERATE_PASS: "AUTO_GENERATE" };
+const POPUP_ACTIONS = new Set(["CONNECT", "SHOW_CHOOSER", "CONFIRM_PAIRING", "REJECT_PAIRING", ...Object.keys(POPUP_FILL_ACTIONS)]);
+
+function isPopupPage(sender) {
+    return VaultSecurity.isExtensionPage(sender) && sender.url.startsWith(chrome.runtime.getURL("popup.html"));
+}
+
+async function connectRemembered() {
+    let device = null;
+    connecting = true;
+    try {
+        const devices = await PolkeyBluetooth.remembered();
+        if (devices.length === 0) return "permission";
+        device = await PolkeyBluetooth.nearby(devices);
+    } finally {
+        connecting = false;
+    }
+    if (!device) return "absent";
+    await connectBluetooth(device);
+    return link && link.kind === "bluetooth" ? "connected" : "failed";
+}
+
+async function connectFromPopup(kind) {
+    for (let attempt = 0; connecting && attempt < 50; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (link && link.kind === kind) return "connected";
+    if (connecting) return "pending";
+    if (kind === "bluetooth") return connectRemembered();
+    if (kind !== "usb" || (await keyPorts()).length === 0) return "permission";
+    if (link) await disconnect(false);
+    await connect();
+    return link ? "connected" : "failed";
+}
+
+async function handlePopupRequest(message) {
+    if (message.type === "CONNECT") return connectFromPopup(message.link);
+    if (message.type === "SHOW_CHOOSER") {
+        showChooser(message.link === "bluetooth" ? "bluetooth" : "usb");
+        returnTabId = Number.isInteger(message.returnTabId) ? message.returnTabId : null;
+        return "ok";
+    }
+    if (message.type === "CONFIRM_PAIRING") {
+        if (!pendingPairing || message.code !== document.getElementById('pairingCode').innerText) return "stale";
+        await confirmPairing();
+        return "ok";
+    }
+    if (message.type === "REJECT_PAIRING") {
+        if (!pendingPairing) return "stale";
+        setTimeout(rejectPairing, 0);
+        return "ok";
+    }
+    const tab = await chrome.tabs.get(message.tabId);
+    const page = VaultSecurity.describePage(tab.url);
+    if (!page || page.key !== message.pageKey) return "page-changed";
+    return startFill(POPUP_FILL_ACTIONS[message.type],
+        { site: page.site, pageKey: page.key, tabId: tab.id }, message.login);
+}
+
+document.getElementById('chooserBtn').onclick = async () => {
+    const kind = document.getElementById('chooserPanel').dataset.link;
+    if (kind === "bluetooth") {
+        await connectBluetooth();
+    } else {
+        if (link) await disconnect(false);
+        await connect();
+    }
+};
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!VaultSecurity.isExtensionPage(sender)) {
@@ -698,8 +808,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return true;
     }
 
+    if (message.target === "dashboard" && POPUP_ACTIONS.has(message.type)) {
+        if (!isPopupPage(sender)) return;
+        handlePopupRequest(message).then(
+            (status) => sendResponse({ status }),
+            () => sendResponse({ status: "failed" }));
+        return true;
+    }
+
     if (message.type === "PING") {
-        sendResponse({ connected: isConnected, authState: authState, transport: link ? link.kind : null });
+        sendResponse({
+            connected: isConnected,
+            authState: authState,
+            transport: link ? link.kind : null,
+            tampered: storageTampered,
+            pairing: pendingPairing ? {
+                code: document.getElementById('pairingCode').innerText,
+                message: document.getElementById('pairingMessage').innerText
+            } : null
+        });
     } else if (message.type === "ACTIVE_SITE") {
         sendResponse({ status: "ok" });
     } else if (message.type === "CMD_LIST_PASS") {

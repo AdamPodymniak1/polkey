@@ -75,7 +75,11 @@ class _TotpTabState extends State<TotpTab> {
                   entry.value.length == 6
                       ? '${entry.value.substring(0, 3)} ${entry.value.substring(3)}'
                       : entry.value,
-                  style: const TextStyle(fontFamily: 'monospace', fontSize: 24),
+                  style: const TextStyle(
+                      fontSize: 26,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 2,
+                      color: PolkeyColors.text),
                 ),
                 onTap: () async {
                   await SystemBridge.copySecret(entry.value);
@@ -86,7 +90,7 @@ class _TotpTabState extends State<TotpTab> {
                   tooltip: 'Delete',
                   onPressed: () async {
                     if (await confirmAction(context, 'Delete',
-                        "Permanently delete '${entry.key}'?", action: 'Delete')) {
+                        "Permanently delete '${entry.key}'?", action: 'Delete', danger: true)) {
                       await widget.session.deleteTotp(entry.key);
                     }
                   },
@@ -133,7 +137,7 @@ class _CountdownBarState extends State<CountdownBar> with SingleTickerProviderSt
         valueListenable: _fraction,
         builder: (context, fraction, _) => LinearProgressIndicator(
           value: fraction,
-          color: fraction <= 5 / 30 ? Colors.redAccent : null,
+          color: fraction <= 5 / 30 ? PolkeyColors.accent : null,
         ),
       ),
     );

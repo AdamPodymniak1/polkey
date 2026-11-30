@@ -16,7 +16,7 @@ function check(name, ok) {
 }
 
 function stubElement() {
-    return { innerText: "", value: "", disabled: false, scrollTop: 0, scrollHeight: 0, addEventListener() {}, style: {} };
+    return { innerText: "", value: "", disabled: false, scrollTop: 0, scrollHeight: 0, addEventListener() {}, style: {}, dataset: {} };
 }
 
 function loadDashboard(tabUrl, store = {}) {
@@ -26,16 +26,21 @@ function loadDashboard(tabUrl, store = {}) {
     const sent = [];
     const filled = [];
     const state = { tabUrl };
+    const session = {};
+    const started = [];
     const context = {
         URL, TextEncoder, TextDecoder, setTimeout, console, BigInt,
         crypto: webcrypto,
         sent,
         written,
         document: { getElementById: (id) => (elements[id] = elements[id] || stubElement()) },
-        window: { addEventListener() {}, close() {} },
+        window: { addEventListener: (name, handler) => { if (name === "DOMContentLoaded") started.push(handler); }, close() {} },
         navigator: { serial: { getPorts: async () => [], addEventListener() {} } },
         chrome: {
-            storage: { local: { get: async (key) => ({ [key]: store[key] }), set: async (values) => Object.assign(store, values) } },
+            storage: {
+                local: { get: async (key) => ({ [key]: store[key] }), set: async (values) => Object.assign(store, values) },
+                session: { get: async (key) => ({ [key]: session[key] }), remove: async (key) => { delete session[key]; } }
+            },
             runtime: {
                 id: ID,
                 getURL: (p) => BASE + p,
@@ -61,7 +66,8 @@ function loadDashboard(tabUrl, store = {}) {
         listeners.forEach((f) => f(message, sender, (r) => { reply = r; }));
         return reply;
     };
-    return { context, deliver, sent, filled, state, elements, written, store };
+    const listen = (message, sender, respond) => listeners.forEach((f) => f(message, sender, respond));
+    return { context, deliver, listen, sent, filled, state, elements, written, store, session, start: () => Promise.all(started.map((handler) => handler())) };
 }
 
 const ECDSA = { name: "ECDSA", namedCurve: "P-256" };
@@ -326,6 +332,143 @@ async function bluetoothTests() {
 const popup = { id: ID, url: BASE + "popup.html" };
 const page = (url, extra = {}) => ({ id: ID, url, frameId: 0, tab: { id: 7, url }, ...extra });
 
+function answer(d, message, sender) {
+    return new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(undefined), 400);
+        d.listen(message, sender, (reply) => { clearTimeout(timer); resolve(reply); });
+    });
+}
+
+async function popupTests() {
+    const login = "bob";
+    const fillMessage = (type, pageKey = "https://bank.example") => ({ target: "dashboard", type, login, tabId: 7, pageKey });
+    const outsiders = [page("https://evil.example/"), { id: ID, url: BASE + "passkey.html" }, { id: ID, url: BASE + "dashboard.html" },
+        { id: "other", url: "chrome-extension://other/popup.html" }];
+    for (const type of ["CONNECT", "SHOW_CHOOSER", "CONFIRM_PAIRING", "REJECT_PAIRING", "FILL_PASS", "GENERATE_PASS"]) {
+        for (const outsider of outsiders) {
+            const d = loadDashboard("https://bank.example/");
+            const reply = await answer(d, fillMessage(type), outsider);
+            check(`${type} is refused for ${outsider.url}`, reply === undefined && d.sent.length === 0);
+        }
+    }
+
+    let d = loadDashboard("https://bank.example/");
+    let reply = await answer(d, fillMessage("FILL_PASS"), popup);
+    check("popup fills a password for the open page", reply.status === "ok" && d.sent.length === 1 &&
+        d.sent[0].cmd === "GET_PASS" && d.sent[0].site === "bank.example" && d.sent[0].login === login);
+
+    d = loadDashboard("https://bank.example/");
+    reply = await answer(d, fillMessage("GENERATE_PASS"), popup);
+    check("popup generates a password for the open page", reply.status === "ok" && d.sent.length === 1 &&
+        d.sent[0].cmd === "SAVE_PASS" && d.sent[0].autogen === true && d.sent[0].site === "bank.example");
+
+    d = loadDashboard("https://evil.example/");
+    reply = await answer(d, fillMessage("FILL_PASS"), popup);
+    check("popup fill stops when the page changed", reply.status === "page-changed" && d.sent.length === 0);
+
+    d = loadDashboard("https://bank.example/");
+    vm.runInContext("authState = 'PIN_REQ'", d.context);
+    reply = await answer(d, fillMessage("FILL_PASS"), popup);
+    check("popup fill needs an unlocked vault", reply.status === "ignored" && d.sent.length === 0);
+
+    d = loadDashboard("https://bank.example/");
+    vm.runInContext("isConnected = false; authState = 'UNKNOWN'", d.context);
+    for (const link of ["usb", "bluetooth"]) {
+        reply = await answer(d, { target: "dashboard", type: "CONNECT", link }, popup);
+        check(`connect over ${link} without permission asks for a click`, reply.status === "permission");
+    }
+    vm.runInContext("link = { kind: 'bluetooth' }", d.context);
+    reply = await answer(d, { target: "dashboard", type: "CONNECT", link: "bluetooth" }, popup);
+    check("connect reports an open link", reply.status === "connected");
+
+    for (const [name, nearby, expected] of [["in range", 1, "connected"], ["out of range", -1, "absent"]]) {
+        d = loadDashboard("https://bank.example/");
+        const fake = fakeBluetooth();
+        let chooser = 0;
+        let watched = 0;
+        let stopped = 0;
+        const known = [];
+        for (let index = 0; index < 2; index++) {
+            const device = await fake.api.requestDevice({ filters: [] });
+            let seen = null;
+            known.push({
+                gatt: device.gatt,
+                addEventListener: (type, handler) => { if (type === "advertisementreceived") seen = handler; },
+                watchAdvertisements: async ({ signal }) => {
+                    watched++;
+                    signal.addEventListener("abort", () => stopped++);
+                    if (index === nearby) setTimeout(seen, 20);
+                }
+            });
+        }
+        d.context.navigator.bluetooth = { getDevices: async () => known, requestDevice: async () => { chooser++; throw new Error("chooser"); } };
+        d.context.AbortController = AbortController;
+        d.context.setTimeout = setTimeout;
+        d.context.clearTimeout = clearTimeout;
+        vm.runInContext("PolkeyBluetooth.SEARCH_MS = 100; isConnected = false; authState = 'UNKNOWN'", d.context);
+        reply = await answer(d, { target: "dashboard", type: "CONNECT", link: "bluetooth" }, popup);
+        check(`remembered key ${name} needs no device list`, !!reply && reply.status === expected && chooser === 0 && watched === 2 && stopped === 2);
+        check(`remembered key ${name} link state`, vm.runInContext("link ? link.kind : null", d.context) === (expected === "connected" ? "bluetooth" : null) &&
+            vm.runInContext("connecting", d.context) === false);
+    }
+
+    for (const [requested, expected] of [[undefined, 1], ["bluetooth", 0], ["usb", 0]]) {
+        d = loadDashboard("https://bank.example/");
+        d.context.navigator.serial.getPorts = async () => [{ getInfo: () => ({ usbVendorId: 0x303a }) }];
+        d.context.opened = [];
+        vm.runInContext("isConnected = false; connect = async () => { opened.push('usb'); }", d.context);
+        if (requested) d.session.requestedLink = requested;
+        await d.start();
+        check(`terminal started for ${requested || "the user"} opens USB ${expected} times`,
+            d.context.opened.length === expected && !("requestedLink" in d.session));
+    }
+
+    const serialPort = (vendor, opened) => ({
+        getInfo: () => ({ usbVendorId: vendor }),
+        open: async () => opened.push(vendor),
+        close: async () => {},
+        readable: { getReader: () => ({ read: () => new Promise(() => {}), cancel: async () => {}, releaseLock() {} }) },
+        writable: { getWriter: () => ({ write: async () => {}, releaseLock() {} }) }
+    });
+    for (const [name, vendors, expected] of [["after the debug port", [0x1a86, 0x303a], [0x303a]], ["missing", [0x1a86], []]]) {
+        d = loadDashboard("https://bank.example/");
+        const opened = [];
+        const requests = [];
+        d.context.navigator.serial.getPorts = async () => vendors.map((vendor) => serialPort(vendor, opened));
+        d.context.navigator.serial.requestPort = async (options) => { requests.push(options.filters[0].usbVendorId); throw new Error("no gesture"); };
+        vm.runInContext("isConnected = false; authState = 'UNKNOWN'", d.context);
+        reply = await answer(d, { target: "dashboard", type: "CONNECT", link: "usb" }, popup);
+        check(`only the key port is opened when it is ${name}`, opened.join() === expected.join() &&
+            reply.status === (expected.length ? "connected" : "permission"));
+        if (!expected.length) {
+            await vm.runInContext("connect()", d.context);
+            check("the device list offers only the key", requests.join() === String(0x303a) && opened.length === 0);
+        }
+    }
+
+    d = loadDashboard("https://bank.example/");
+    vm.runInContext("isConnected = false; authState = 'UNKNOWN'; connecting = true", d.context);
+    setTimeout(() => vm.runInContext("connecting = false; link = { kind: 'bluetooth' }", d.context), 150);
+    d.context.setTimeout = setTimeout;
+    reply = await answer(d, { target: "dashboard", type: "CONNECT", link: "bluetooth" }, popup);
+    check("popup waits for a connection in progress", !!reply && reply.status === "connected");
+
+    const identity = await newIdentity();
+    const store = {};
+    d = await startSession(store);
+    const device = await deviceReply(d.hostHex, identity);
+    await d.line(device.line);
+    const state = d.deliver({ target: "dashboard", type: "PING" }, popup);
+    check("popup learns the pairing code", state.authState === "PAIRING_REQ" && /^[0-9A-F]{4}-[0-9A-F]{4}$/.test(state.pairing.code));
+    reply = await answer(d, { target: "dashboard", type: "CONFIRM_PAIRING", code: "0000-0000" }, popup);
+    check("stale pairing code is not accepted", reply.status === "stale" && d.written.length === 0 && !store.pinnedDevice);
+    reply = await answer(d, { target: "dashboard", type: "CONFIRM_PAIRING", code: state.pairing.code }, popup);
+    await vm.runInContext("sendQueue", d.context);
+    check("popup can confirm the pairing", reply.status === "ok" && store.pinnedDevice === device.identity && d.written.length === 1);
+    await d.line(await device.seal(0, { type: "event", module: "SYS", event: "BOOT", data: { pin_set: true, storage_tampered: true } }));
+    check("popup learns about tampered storage", d.deliver({ target: "dashboard", type: "PING" }, popup).tampered === true);
+}
+
 async function main() {
     let d = loadDashboard("https://bank.example/login");
     for (const type of ["SEND", "CMD_LIST_PASS", "CMD_DELETE_PASS", "CMD_SHOW_PASS", "CMD_UPDATE_SETTINGS",
@@ -393,6 +536,7 @@ async function main() {
     c.deliver(fill, { id: "other" });
     check("content script refuses another sender", c.field.value === "");
 
+    await popupTests();
     await tunnelTests();
     await bluetoothTests();
     await retryTests();

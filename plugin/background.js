@@ -10,7 +10,7 @@ chrome.runtime.onInstalled.addListener(async () => {
     });
     chrome.contextMenus.create({
         id: "generate-esp32-password",
-        title: "Generate ESP32 Password & Save",
+        title: "Generate Polkey Password & Save",
         contexts: ["editable", "page"]
     });
 
@@ -49,7 +49,7 @@ chrome.runtime.onMessage.addListener((message, sender) => {
     if (message.target === "background" && message.type === "STATE_CHANGED") {
         if (message.authState === "AWAITING_FINGERPRINT") {
             chrome.action.setBadgeText({ text: "TOUCH" });
-            chrome.action.setBadgeBackgroundColor({ color: "#00FFFF" });
+            chrome.action.setBadgeBackgroundColor({ color: "#FF4D1C" });
 
             if (chrome.action.openPopup) {
                 chrome.action.openPopup().catch(() => {});

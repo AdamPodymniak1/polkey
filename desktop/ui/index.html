@@ -4,53 +4,65 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Polkey</title>
+    <link rel="stylesheet" href="theme.css">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <h1>Polkey</h1>
-    <div id="status">Not connected</div>
-    <div id="error" role="alert"></div>
-
-    <section id="prompt" class="hidden">
-        <div id="promptText"></div>
-        <form id="pinForm" class="hidden" autocomplete="off">
-            <input type="password" id="pin" placeholder="PIN of the key" autocomplete="off">
-            <button type="submit" class="primary">Continue</button>
-        </form>
-        <div id="accounts" class="hidden"></div>
-        <button id="promptCancel" class="hidden">Cancel</button>
-    </section>
-
-    <section id="pairing" class="hidden">
-        <div id="pairingMessage"></div>
-        <div id="pairingCode"></div>
-        <button id="pairingConfirm" class="primary">Codes match, pair</button>
-        <button id="pairingReject">Cancel</button>
-    </section>
-
-    <section id="connectSection">
-        <h2>Connect</h2>
-        <button id="connectBluetooth" class="primary">Connect over Bluetooth</button>
-        <div class="row">
-            <select id="ports" aria-label="Serial port"></select>
-            <button id="refreshPorts" title="Refresh the port list">Refresh</button>
+    <header class="masthead">
+        <canvas data-ascii id="field" aria-hidden="true"></canvas>
+        <div class="masthead-title">
+            <h1 class="wordmark">Polkey</h1>
+            <div class="kicker">desktop provider</div>
         </div>
-        <button id="connectUsb">Connect over USB</button>
-    </section>
+    </header>
 
-    <section id="connected" class="hidden">
-        <button id="disconnect">Disconnect</button>
-        <dl id="info"></dl>
-    </section>
+    <main>
+        <div id="status" class="status">Not connected</div>
+        <div id="error" role="alert"></div>
 
-    <section id="providerSection">
-        <h2>Passkey provider</h2>
-        <p id="providerText"></p>
-        <button id="providerStart" class="primary">Turn on</button>
-        <button id="providerStop" class="hidden">Turn off</button>
-    </section>
+        <section id="prompt" class="panel alert reveal hidden">
+            <div id="promptText"></div>
+            <form id="pinForm" class="hidden" autocomplete="off">
+                <input type="password" id="pin" placeholder="PIN of the key" autocomplete="off">
+                <button type="submit" class="primary">Continue</button>
+            </form>
+            <div id="accounts" class="hidden"></div>
+            <button id="promptCancel" class="hidden">Cancel</button>
+        </section>
 
-    <button id="forget" class="hidden">Forget the paired key</button>
+        <section id="pairing" class="panel alert reveal hidden">
+            <div id="pairingMessage"></div>
+            <div id="pairingCode"></div>
+            <button id="pairingConfirm" class="primary">Codes match, pair</button>
+            <button id="pairingReject">Cancel</button>
+        </section>
+
+        <section id="connectSection" class="panel reveal">
+            <h2>Connect</h2>
+            <button id="connectBluetooth" class="primary">Connect over Bluetooth</button>
+            <div class="row">
+                <select id="ports" aria-label="Serial port"></select>
+                <button id="refreshPorts" title="Refresh the port list">Refresh</button>
+            </div>
+            <button id="connectUsb">Connect over USB</button>
+        </section>
+
+        <section id="connected" class="panel reveal hidden">
+            <h2>Key</h2>
+            <dl id="info"></dl>
+            <button id="disconnect" class="danger">Disconnect</button>
+        </section>
+
+        <section id="providerSection" class="panel">
+            <h2>Passkey provider</h2>
+            <p id="providerText" class="note"></p>
+            <button id="providerStart" class="primary">Turn on</button>
+            <button id="providerStop" class="hidden">Turn off</button>
+        </section>
+
+        <button id="forget" class="hidden">Forget the paired key</button>
+    </main>
+    <script src="ascii.js"></script>
     <script src="main.js"></script>
 </body>
 </html>

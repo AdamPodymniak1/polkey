@@ -16,6 +16,9 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 * **Passkey Provider:** With **Use Polkey for passkeys on websites** turned on, website registration and sign-in go to the key through the extension's encrypted tunnel, over USB or Bluetooth. A window shows the site, asks for the key's PIN (or fingerprint) and lets you choose the account, or hand the request back to the browser. See [Passkeys over Bluetooth](#passkeys-over-bluetooth).
 
 
+* **Popup Control:** Connecting, pairing, autofill for the open page and every other function except typed terminal commands are available from the popup. Over USB the extension offers and opens only the key's own port (vendor `0x303A`), not the board's UART port. See [Chrome Extension Installation](#chrome-extension-installation) for Bluetooth.
+
+
 * **Context Menu Autofill:** Right-click context menu options to autofill saved credentials or automatically generate and save new passwords for the active domain.
 
 
@@ -108,13 +111,13 @@ Signing in to the operating system itself is not supported. Any program that can
 
 ## How It Works
 
-1. **Hardware Connection & Pairing:** Opening the terminal establishes a WebSerial connection with the ESP32-S3, and both sides set up an encrypted tunnel. On the first connection, or after a factory reset, compare the pairing code in the terminal tab with the one on the device and confirm. Plain-text commands are rejected.
+1. **Hardware Connection & Pairing:** Connect from the popup or from the terminal tab; the tab holds the WebSerial or Web Bluetooth connection with the ESP32-S3, and both sides set up an encrypted tunnel. On the first connection, or after a factory reset, compare the pairing code in the popup or the terminal tab with the one on the device and confirm. Plain-text commands are rejected.
 
 
 2. **Authentication:** The user unlocks the vault by submitting the master PIN in the popup or the app; a fingerprint cannot unlock it. Fingerprint (or button) approval on the device is requested separately for sensitive operations. The session ends after 5 minutes of inactivity, when the port is closed or when the Bluetooth connection is lost.
 
 
-3. **Password Autofill:** When visiting a website, right-clicking on an input field allows you to select **Autofill Saved Password** or **Generate ESP32 Password & Save**. The extension requests the credential from the ESP32-S3 over the secure tunnel and automatically fills in the password input on the active page. Autofill works only on HTTPS pages, `localhost` and local files, fills the form that was right-clicked, and is abandoned if the tab has moved to another page before the password arrives.
+3. **Password Autofill:** When visiting a website, right-clicking on an input field allows you to select **Autofill Saved Password** or **Generate Polkey Password & Save**. The extension requests the credential from the ESP32-S3 over the secure tunnel and automatically fills in the password input on the active page. Autofill works only on HTTPS pages, `localhost` and local files, fills the form that was right-clicked, and is abandoned if the tab has moved to another page before the password arrives.
 
 
 4. **TOTP Generation:** Opening the TOTP tab retrieves current epoch-synchronized 6-digit codes from the hardware, automatically updating the countdown timer every second.
@@ -123,7 +126,7 @@ Signing in to the operating system itself is not supported. Any program that can
 5. **Bluetooth:** Set a PIN over USB, then enable Bluetooth in the extension or the app (the key restarts) and open pairing. Pair the phone or computer with the code shown on the OLED. On builds with a display you can also hold the button on **GPIO15** for 3 seconds and confirm with a touch. The serial commands are `BLE_STATUS`, `BLE_ENABLE`, `BLE_DISABLE`, `BLE_PAIR` and `BLE_FORGET`. Every reset removes the pairings and turns Bluetooth off.
 
 
-6. **Passkeys:** Turn the provider on in the extension popup (reload pages that were already open), connect in the terminal tab, then register or sign in on a website and choose **Use Polkey** in the window that opens. Browsers may list the key as an unknown Bluetooth device, because it advertises no name outside pairing. Connecting over Bluetooth can take from a few seconds to a few minutes with some adapters; the connection is retried automatically. For passkeys on a phone see [Android App](#android-app).
+6. **Passkeys:** Turn the provider on in the extension popup (reload pages that were already open), connect the key, then register or sign in on a website and choose **Use Polkey** in the window that opens. Browsers may list the key as an unknown Bluetooth device, because it advertises no name outside pairing. Connecting over Bluetooth can take from a few seconds to a few minutes with some adapters; the connection is retried automatically, but an attempt may still fail and has to be repeated. If every attempt fails on Windows, turn Bluetooth off and on. For passkeys on a phone see [Android App](#android-app).
 
 
 
@@ -138,7 +141,8 @@ Signing in to the operating system itself is not supported. Any program that can
 5. Select the extension directory containing `manifest.json`, `background.js`, `popup.html`, and `dashboard.html`.
 
 
-6. Click the extension icon in your browser toolbar, then click **Open Hardware Terminal** to connect your ESP32-S3 board over WebSerial, or **Connect over Bluetooth** after pairing the key in the system Bluetooth settings.
+6. Click the extension icon in your browser toolbar, then **Connect over USB**, or **Connect over Bluetooth** after pairing the key in the system Bluetooth settings. The first time, the browser asks for access to the device on the terminal tab; the popup leads you there.
+7. Chrome cannot show its device list in the popup. To connect over Bluetooth without leaving the popup, set `chrome://flags/#enable-web-bluetooth-new-permissions-backend` (**Use the new permissions backend for Web Bluetooth**) to **Enabled**, restart the browser and choose the key once. The flag is experimental and applies to the whole browser; without it every Bluetooth connection requires choosing the key on the terminal tab.
 
 
 
@@ -156,7 +160,7 @@ powershell -ExecutionPolicy Bypass -File desktop\windows\install.ps1 -Executable
 
 Add `-Remove` to uninstall. Turn the extension's provider off while you use the app, otherwise the extension takes browser requests first. Windows lists in its picker the passkeys created through the app.
 
-**Linux.** The app creates a virtual FIDO HID key through `/dev/uhid`. Give your user access with the rule in `desktop/linux/70-polkey-uhid.rules` and the `polkey` group, then run `sudo modprobe uhid`. Note that members of that group can create any virtual input device, including keyboards. This part has been tested only through a test socket, not on a real `/dev/uhid`.
+**Linux.** The app creates a virtual FIDO HID key through `/dev/uhid`. Give your user access with the rule in `desktop/linux/70-polkey-uhid.rules` and the `polkey` group, then run `sudo modprobe uhid`. Note that members of that group can create any virtual input device, including keyboards.
 
 **Building.**
 
@@ -429,10 +433,11 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 * [x] **Custom PCB:** Design a custom Printed Circuit Board (PCB).
 * [ ] **Browser Extension Security:** Audit the browser extension pipeline against malicious script injections and clickjacking vectors.
 * [ ] **Passkeys in native Android apps:** The provider serves browsers only; native apps need a check of their association with a website.
-* [ ] **Linux virtual key:** Check the desktop app with a real `/dev/uhid`.
 
 ---
 
 ## License
 
 This project is licensed under the GNU GPL License. See the LICENSE file for details.
+
+The interfaces use the bundled JetBrains Mono typeface, licensed under the SIL Open Font License 1.1 (`OFL.txt` next to the font files).

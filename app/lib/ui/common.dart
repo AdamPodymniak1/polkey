@@ -1,9 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
-ThemeData polkeyTheme() => ThemeData(
-      colorScheme: ColorScheme.fromSeed(seedColor: Colors.cyan, brightness: Brightness.dark),
-      inputDecorationTheme: const InputDecorationTheme(border: OutlineInputBorder()),
-    );
+import 'theme.dart';
+
+export 'theme.dart';
 
 void showNotice(BuildContext context, String text) {
   final messenger = ScaffoldMessenger.maybeOf(context);
@@ -13,7 +12,7 @@ void showNotice(BuildContext context, String text) {
 }
 
 Future<bool> confirmAction(BuildContext context, String title, String text,
-    {String action = 'Continue'}) async {
+    {String action = 'Continue', bool danger = false}) async {
   final result = await showDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
@@ -21,7 +20,13 @@ Future<bool> confirmAction(BuildContext context, String title, String text,
       content: Text(text),
       actions: [
         TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
-        FilledButton(onPressed: () => Navigator.pop(context, true), child: Text(action)),
+        if (danger)
+          OutlinedButton(
+              style: dangerButtonStyle(),
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(action))
+        else
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: Text(action)),
       ],
     ),
   );
@@ -141,21 +146,44 @@ class SectionCard extends StatelessWidget {
   Widget build(BuildContext context) {
     return Card(
       margin: const EdgeInsets.fromLTRB(12, 6, 12, 6),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
+      child: Stack(
+        children: [
+          const Positioned(
+              left: 0,
+              top: 0,
+              width: 28,
+              height: 3,
+              child: ColoredBox(color: PolkeyColors.accent)),
+          Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(child: Text(title, style: Theme.of(context).textTheme.titleMedium)),
-                ?trailing,
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 32),
+                  child: Row(
+                    children: [
+                      const ExcludeSemantics(
+                          child: Text('/ ',
+                              style: TextStyle(
+                                  color: PolkeyColors.accent, fontWeight: FontWeight.w700))),
+                      Expanded(
+                          child: Text(title,
+                              style: const TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 0.8,
+                                  color: PolkeyColors.soft))),
+                      ?trailing,
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 8),
+                ...children,
               ],
             ),
-            const SizedBox(height: 8),
-            ...children,
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -172,11 +200,87 @@ class LetterAvatar extends StatelessWidget {
     for (final unit in clean.toLowerCase().codeUnits) {
       hue = (hue * 31 + unit) % 360;
     }
-    return CircleAvatar(
-      radius: 16,
-      backgroundColor: HSLColor.fromAHSL(1, hue.toDouble(), 0.55, 0.35).toColor(),
-      foregroundColor: Colors.white,
-      child: Text(clean.isEmpty ? '?' : clean.characters.first.toUpperCase()),
+    return Container(
+      width: 34,
+      height: 34,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: HSLColor.fromAHSL(1, hue.toDouble(), 0.35, 0.17).toColor(),
+        border: Border(
+            bottom: BorderSide(
+                width: 2, color: HSLColor.fromAHSL(1, hue.toDouble(), 0.8, 0.62).toColor())),
+      ),
+      child: Text(clean.isEmpty ? '?' : clean.characters.first.toUpperCase(),
+          textScaler: TextScaler.noScaling,
+          style: const TextStyle(fontWeight: FontWeight.w700, color: PolkeyColors.text)),
+    );
+  }
+}
+
+class Reveal extends StatelessWidget {
+  const Reveal({super.key, required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) return child;
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      child: child,
+      builder: (context, value, child) => Opacity(
+        opacity: value,
+        child: Transform.translate(offset: Offset(0, 8 * (1 - value)), child: child),
+      ),
+    );
+  }
+}
+
+class AlertStrip extends StatelessWidget {
+  const AlertStrip(this.text,
+      {super.key, this.icon = Icons.fingerprint, this.color = PolkeyColors.accent});
+  final String text;
+  final IconData icon;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Reveal(
+      child: Container(
+        width: double.infinity,
+        margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: Color.alphaBlend(color.withValues(alpha: 0.1), PolkeyColors.surface),
+          border: Border.all(color: color),
+        ),
+        child: Row(
+          children: [
+            Icon(icon, color: color),
+            const SizedBox(width: 12),
+            Expanded(child: Text(text, style: const TextStyle(fontWeight: FontWeight.w700))),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class PairingCode extends StatelessWidget {
+  const PairingCode(this.code, {super.key});
+  final String code;
+
+  @override
+  Widget build(BuildContext context) {
+    return FittedBox(
+      fit: BoxFit.scaleDown,
+      child: Text(code,
+          style: const TextStyle(
+              fontSize: 34,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 4,
+              color: PolkeyColors.accent)),
     );
   }
 }

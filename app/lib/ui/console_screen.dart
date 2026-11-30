@@ -51,7 +51,8 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
                     itemCount: log.length,
                     itemBuilder: (context, index) => SelectableText(
                       log[log.length - 1 - index],
-                      style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                      style: const TextStyle(
+                          fontSize: 11, height: 1.6, color: PolkeyColors.soft),
                     ),
                   );
                 },

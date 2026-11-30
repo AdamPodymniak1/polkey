@@ -7,6 +7,32 @@ var PolkeyBluetooth = {
     CONNECT_ATTEMPTS: 6,
     CONNECT_PAUSE: 1000,
     MAX_LINE: 1048576,
+    SEARCH_MS: 8000,
+
+    remembers() {
+        return !!(navigator.bluetooth && navigator.bluetooth.getDevices);
+    },
+
+    async remembered() {
+        return this.remembers() ? navigator.bluetooth.getDevices() : [];
+    },
+
+    async nearby(devices) {
+        const search = new AbortController();
+        let timer = null;
+        try {
+            return await new Promise((resolve) => {
+                timer = setTimeout(() => resolve(null), this.SEARCH_MS);
+                for (const device of devices) {
+                    device.addEventListener("advertisementreceived", () => resolve(device), { once: true, signal: search.signal });
+                    device.watchAdvertisements({ signal: search.signal }).catch(() => {});
+                }
+            });
+        } finally {
+            clearTimeout(timer);
+            search.abort();
+        }
+    },
 
     lineReader(onLine) {
         const decoder = new TextDecoder();
@@ -31,8 +57,8 @@ var PolkeyBluetooth = {
         };
     },
 
-    async open(onLine, onClose) {
-        const device = await navigator.bluetooth.requestDevice({ filters: [{ services: [this.SERVICE] }] });
+    async open(onLine, onClose, known) {
+        const device = known || await navigator.bluetooth.requestDevice({ filters: [{ services: [this.SERVICE] }] });
         let closed = false;
         let established = false;
         let writing = Promise.resolve();
