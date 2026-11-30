@@ -10,6 +10,10 @@ let isConnected = false;
 let authState = "UNKNOWN";
 let pendingAutoGenerate = null;
 let pendingGetPassword = null;
+const ctapLink = PolkeyCtapLink.create(
+    (command) => sendSecure(command),
+    (owner, status) => chrome.runtime.sendMessage({ target: "passkey", type: "CTAP_KEEPALIVE", requestId: owner, status }).catch(() => {})
+);
 
 const terminal = document.getElementById('terminal');
 const connectBtn = document.getElementById('connectBtn');
@@ -189,6 +193,7 @@ async function disconnect(closeWindow = true) {
     setAuthState("UNKNOWN");
     pendingAutoGenerate = null;
     pendingGetPassword = null;
+    ctapLink.reset();
     showConnected(null);
 
     if (current) await current.close();
@@ -202,6 +207,8 @@ function processIncomingLine(text) {
     } catch (e) {
         // Fallback for non-JSON or raw system lines
     }
+
+    if (ctapLink.handle(jsonMsg)) return;
 
     if (jsonMsg) {
         if (jsonMsg.type === "event") {
@@ -547,6 +554,7 @@ async function rejectPairing() {
 }
 
 async function activateTunnel(candidate) {
+    ctapLink.reset();
     tunnel = candidate;
     terminal.innerText += "[System] Secure Tunnel Established.\n";
     await sendSecure({ cmd: "RESTART_SYSTEM" });
@@ -635,6 +643,10 @@ inputField.addEventListener("keyup", async (event) => { if (event.key === "Enter
 
 const CONTENT_SCRIPT_ACTIONS = new Set(["GET_PASSWORD", "AUTO_GENERATE"]);
 
+function isPasskeyPage(sender) {
+    return VaultSecurity.isExtensionPage(sender) && sender.url.startsWith(chrome.runtime.getURL("passkey.html"));
+}
+
 function describeRequester(sender) {
     if (!sender || sender.id !== chrome.runtime.id || !sender.tab || sender.frameId !== 0) return null;
     const page = VaultSecurity.describePage(sender.url);
@@ -667,6 +679,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             sendResponse({ status: handleContentRequest(message, sender) });
         }
         return;
+    }
+
+    if (message.type === "CTAP_STATUS" || message.type === "CTAP" || message.type === "CTAP_CANCEL") {
+        if (message.target !== "dashboard" || !isPasskeyPage(sender)) return;
+        if (message.type === "CTAP_STATUS") {
+            sendResponse({ ready: !!tunnel });
+        } else if (message.type === "CTAP_CANCEL") {
+            ctapLink.cancel(message.requestId);
+            sendResponse({ ok: true });
+        } else if (!tunnel || typeof message.data !== "string") {
+            sendResponse({ ok: false, error: "The key is not connected." });
+        } else {
+            ctapLink.run(message.requestId, message.data).then(
+                (data) => sendResponse({ ok: true, data }),
+                (error) => sendResponse({ ok: false, error: error.message }));
+        }
+        return true;
     }
 
     if (message.type === "PING") {

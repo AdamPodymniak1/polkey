@@ -31,7 +31,7 @@ static bool assertionIsSilent(const uint8_t *body, size_t length) {
     return false;
 }
 
-static uint64_t clientPinSubcommand(const uint8_t *body, size_t length) {
+uint64_t fidoClientPinSubcommand(const uint8_t *body, size_t length) {
     CborParser parser(body, length);
     uint8_t type;
     uint64_t pairs;
@@ -62,7 +62,7 @@ FidoTouchClass fidoClassifyCtap2(const uint8_t *request, size_t length) {
         case 0x02:
             return assertionIsSilent(request + 1, length - 1) ? FIDO_TOUCH_NONE : FIDO_TOUCH_OPERATION;
         case 0x06:
-            return clientPinSubcommand(request + 1, length - 1) == 6 ? FIDO_TOUCH_OPERATION : FIDO_TOUCH_NONE;
+            return fidoClientPinSubcommand(request + 1, length - 1) == 6 ? FIDO_TOUCH_OPERATION : FIDO_TOUCH_NONE;
         case 0x0B:
             return FIDO_TOUCH_SELECTION;
         default:
@@ -79,12 +79,15 @@ FidoTouchClass fidoClassifyU2f(const uint8_t *apdu, size_t length) {
 
 bool TransportArbiter::admit(FidoTransportId transport, FidoTouchClass touch) {
     Slot &own = slots[transport];
-    Slot &other = slots[transport == FIDO_TRANSPORT_USB ? FIDO_TRANSPORT_BLE : FIDO_TRANSPORT_USB];
-    if (other.active) {
+    bool refused = false;
+    for (int i = 0; i < FIDO_TRANSPORT_COUNT; i++) {
+        Slot &other = slots[i];
+        if (i == transport || !other.active) continue;
         bool bothSelect = touch == FIDO_TOUCH_SELECTION && other.touch == FIDO_TOUCH_SELECTION;
         if (touch != FIDO_TOUCH_NONE && other.touch != FIDO_TOUCH_NONE && !bothSelect) other.conflicted = true;
-        return false;
+        refused = true;
     }
+    if (refused) return false;
     own.active = true;
     if (touch > own.touch) own.touch = touch;
     return true;

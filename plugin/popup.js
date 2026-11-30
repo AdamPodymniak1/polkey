@@ -6,6 +6,10 @@ const pinInput = document.getElementById('pinInput');
 const navTabs = document.getElementById('navTabs');
 const vaultMsg = document.getElementById('vaultMessage');
 
+const passkeyToggle = document.getElementById('passkeyToggle');
+chrome.storage.local.get("passkeyProvider").then((stored) => { passkeyToggle.checked = stored.passkeyProvider === true; });
+passkeyToggle.onchange = () => chrome.storage.local.set({ passkeyProvider: passkeyToggle.checked });
+
 let isAuthenticated = false;
 let currentAuthState = "UNKNOWN";
 let lastRefreshedEpochStep = -1;

@@ -13,6 +13,8 @@
 #include "BleFido.h"
 #include "CtapBle.h"
 #include "CryptoWorker.h"
+#include "CtapTunnelPort.h"
+#include "ManagementLink.h"
 #include <algorithm>
 #include "esp_mac.h"
 
@@ -56,7 +58,9 @@ static bool interruptedByConflict = false;
 static uint32_t bleRequestGeneration = 0;
 
 static String operationLabel(const char *operation) {
-    return currentTransport == FIDO_TRANSPORT_BLE ? String("BLE ") + operation : String(operation);
+    bool wireless = currentTransport == FIDO_TRANSPORT_BLE ||
+                    (currentTransport == FIDO_TRANSPORT_TUNNEL && linkOwner() == LINK_BLE);
+    return wireless ? String("BLE ") + operation : String(operation);
 }
 
 class FidoTouchGuard {
@@ -191,7 +195,7 @@ static PinTokenKind verifyTokenParam(const uint8_t *msg, size_t msgLen, const ui
 }
 
 static void clearNextAssertion();
-static void forgetBleBoundState();
+static void forgetChannelState(uint32_t channel);
 
 static uint8_t consecutivePinFailures = 0;
 
@@ -448,6 +452,14 @@ void FIDO2HIDDevice::sendCtapResponse(uint32_t channel, uint8_t cmd, const uint8
     static const uint8_t conflictStatus = CTAP2_ERR_TOUCH_CONFLICT;
     if (interruptedByConflict && cmd == CTAPHID_CBOR && len == 1 && data != nullptr && data[0] == 0x2D) {
         data = &conflictStatus;
+    }
+    if (channel == FIDO_TUNNEL_CHANNEL) {
+        if (cmd == CTAPHID_KEEPALIVE) {
+            ctapTunnelKeepalive(len > 0 ? data[0] : FIDO_BLE_STATUS_PROCESSING);
+        } else if (cmd == CTAPHID_CBOR) {
+            ctapTunnelRespond(data, len);
+        }
+        return;
     }
     if (channel == FIDO_BLE_CHANNEL) {
         if (cmd == CTAPHID_KEEPALIVE) {
@@ -855,7 +867,7 @@ void FIDO2HIDDevice::processCtapCommand(uint32_t channel, uint8_t cmd, uint8_t* 
         uint32_t newCid;
         if (channel == 0xFFFFFFFF) {
             newCid = esp_random();
-            while (newCid == 0 || newCid == 0xFFFFFFFF || newCid == FIDO_BLE_CHANNEL) newCid = esp_random();
+            while (newCid == 0 || newCid == 0xFFFFFFFF || newCid == FIDO_BLE_CHANNEL || newCid == FIDO_TUNNEL_CHANNEL) newCid = esp_random();
         } else {
             newCid = channel;
             if (ctapExpectedLen > 0 && ctapCurrentChannel == channel) {
@@ -1024,14 +1036,14 @@ static void writeCosePublicKey(CborEncoder &enc, int algId, const uint8_t *pk, s
     }
 }
 
-static void forgetBleBoundState() {
-    if (nextAssertionChannel == FIDO_BLE_CHANNEL) clearNextAssertion();
-    if (uvPresenceChannel == FIDO_BLE_CHANNEL) uvPresencePending = false;
-    if (enumChannel == FIDO_BLE_CHANNEL) {
+static void forgetChannelState(uint32_t channel) {
+    if (nextAssertionChannel == channel) clearNextAssertion();
+    if (uvPresenceChannel == channel) uvPresencePending = false;
+    if (enumChannel == channel) {
         enumRpActive = false;
         enumCredActive = false;
     }
-    if (largeBlobChannel == FIDO_BLE_CHANNEL && largeBlobWriteBuffer) {
+    if (largeBlobChannel == channel && largeBlobWriteBuffer) {
         free(largeBlobWriteBuffer);
         largeBlobWriteBuffer = nullptr;
         largeBlobWriteBufferCapacity = 0;
@@ -2637,6 +2649,12 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         }
 
         fidoLogf("PIN", "clientPin sub=0x%02X proto=%u keyAgreementLen=%u pinHashEncLen=%u perms=0x%llX", (unsigned)subCommand, (unsigned)pinProtocol, (unsigned)keyAgreementLen, (unsigned)pinHashEncLen, (unsigned long long)permissions);
+        if (channel == FIDO_TUNNEL_CHANNEL && !ctapTunnelPinSubcommandAllowed(subCommand)) {
+            uint8_t err = CTAP2_ERR_NOT_ALLOWED;
+            sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
+            free(responseBuffer);
+            return;
+        }
         responseBuffer[0] = 0x00;
         CborEncoder encoder(&responseBuffer[1], 8191);
 
@@ -4677,7 +4695,7 @@ void FIDO2HIDDevice::_onOutput(uint8_t report_id, const uint8_t* buffer, uint16_
     fidoLogf("HID", "pkt ch=%08X b4=%02X len=%u exp=%u rcv=%u pend=%d", (unsigned)channel, buffer[4], (unsigned)len, (unsigned)ctapExpectedLen, (unsigned)ctapReceivedLen, hasPendingCommand ? 1 : 0);
 #endif
 
-    if (channel == 0 || channel == FIDO_BLE_CHANNEL || (channel == 0xFFFFFFFF && buffer[4] != CTAPHID_INIT)) {
+    if (channel == 0 || channel == FIDO_BLE_CHANNEL || channel == FIDO_TUNNEL_CHANNEL || (channel == 0xFFFFFFFF && buffer[4] != CTAPHID_INIT)) {
         queueHidError(channel, 0x0B);
         return;
     }
@@ -4816,7 +4834,7 @@ static void finishUsbRequest(FIDO2HIDDevice &device) {
 }
 
 bool FIDO2HIDDevice::interrupted(uint32_t channel) {
-    if (channel == FIDO_BLE_CHANNEL) {
+    if (channel == FIDO_BLE_CHANNEL || channel == FIDO_TUNNEL_CHANNEL) {
         if (hasPendingCommand && pendingCmd == CTAPHID_CANCEL) {
             hasPendingCommand = false;
         } else if (hasPendingCommand && pendingCmd == CTAPHID_INIT && pendingLen >= 8) {
@@ -4826,11 +4844,11 @@ bool FIDO2HIDDevice::interrupted(uint32_t channel) {
             hasPendingCommand = false;
             processCtapCommand(initChannel, CTAPHID_INIT, nonce, sizeof(nonce));
         }
-        if (fidoTransportConflicted(FIDO_TRANSPORT_BLE)) {
+        if (fidoTransportConflicted(channel == FIDO_BLE_CHANNEL ? FIDO_TRANSPORT_BLE : FIDO_TRANSPORT_TUNNEL)) {
             interruptedByConflict = true;
             return true;
         }
-        return bleCancelRequested(bleRequestGeneration);
+        return channel == FIDO_BLE_CHANNEL ? bleCancelRequested(bleRequestGeneration) : ctapTunnelCancelled();
     }
     if (hasPendingCommand && pendingCmd == CTAPHID_CANCEL && pendingChannel == channel) {
         hasPendingCommand = false;
@@ -4848,13 +4866,13 @@ void FIDO2HIDDevice::pollBle() {
     uint32_t generation = bleConnectionGeneration();
     if (generation != seenGeneration) {
         seenGeneration = generation;
-        forgetBleBoundState();
+        forgetChannelState(FIDO_BLE_CHANNEL);
     }
     BleRequest request;
     if (!bleTakeRequest(request)) return;
     if (request.generation != seenGeneration) {
         seenGeneration = request.generation;
-        forgetBleBoundState();
+        forgetChannelState(FIDO_BLE_CHANNEL);
     }
     currentTransport = FIDO_TRANSPORT_BLE;
     interruptedByConflict = false;
@@ -4874,6 +4892,28 @@ void FIDO2HIDDevice::pollBle() {
     memset(request.data, 0, request.length);
     free(request.data);
     bleFinishRequest(request.generation);
+    currentTransport = FIDO_TRANSPORT_USB;
+    interruptedByConflict = false;
+}
+
+void FIDO2HIDDevice::pollTunnel() {
+    static uint32_t seenEpoch = 0;
+    uint32_t epoch = tunnelEpoch();
+    if (epoch != seenEpoch) {
+        seenEpoch = epoch;
+        forgetChannelState(FIDO_TUNNEL_CHANNEL);
+    }
+    CtapTunnelRequest request;
+    if (!ctapTunnelTake(request)) return;
+    currentTransport = FIDO_TRANSPORT_TUNNEL;
+    interruptedByConflict = false;
+    if (ctapTunnelCancelled()) {
+        uint8_t status = 0x2D;
+        sendCtapResponse(FIDO_TUNNEL_CHANNEL, CTAPHID_CBOR, &status, 1);
+    } else {
+        processCborCommand(FIDO_TUNNEL_CHANNEL, request.data, request.length);
+    }
+    ctapTunnelFinish();
     currentTransport = FIDO_TRANSPORT_USB;
     interruptedByConflict = false;
 }

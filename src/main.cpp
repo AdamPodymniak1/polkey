@@ -20,6 +20,7 @@
 #include "PinThrottle.h"
 #include "LineAssembler.h"
 #include "ManagementLink.h"
+#include "CtapTunnelPort.h"
 #include "esp_flash.h"
 #include "USB.h"
 #include "USBCDC.h"
@@ -34,6 +35,7 @@ void fidoTask(void *pvParameters) {
     while (1) {
         FidoHID.poll();
         FidoHID.pollBle();
+        FidoHID.pollTunnel();
         vTaskDelay(10 / portTICK_PERIOD_MS);
     }
 }
@@ -72,6 +74,7 @@ static bool readSerialLine(String &lineOut) {
         if (next < 0) break;
         if (usbInput.push((char)next, millis())) {
             lineOut = usbInput.line().c_str();
+            usbInput.release();
             return true;
         }
     }
@@ -106,6 +109,7 @@ static bool readBleLine(String &lineOut) {
         while (used < filled) {
             if (bleInput.push((char)chunk[used++], millis())) {
                 lineOut = bleInput.line().c_str();
+                bleInput.release();
                 return true;
             }
         }
@@ -327,7 +331,7 @@ static void pollPairingButton() {
 #endif
 
 static void openSession(LinkId from, const String &clientKey) {
-    bool busy = currentCommandState != STATE_READY;
+    bool busy = currentCommandState != STATE_READY || ctapTunnelBusy();
     if (!managementMayClaim(from, linkOwner(), authenticated, busy, millis() - sessionActivityMs)) {
         linkSendError(from, "SESSION_BUSY");
         return;
@@ -341,7 +345,7 @@ static void openSession(LinkId from, const String &clientKey) {
     if (!processHandshake(clientKey)) linkRelease();
 }
 
-static void handleSessionLine(LinkId from, String rawInput) {
+static void handleSessionLine(LinkId from, String &rawInput) {
     rawInput.trim();
 
     if (rawInput.startsWith("DH_INIT:")) {
@@ -356,11 +360,13 @@ static void handleSessionLine(LinkId from, String rawInput) {
     }
     if (!owned) return;
     String input = decryptMsg(rawInput);
+    rawInput = String();
     if (input == "") return;
     sessionActivityMs = millis();
 
     JsonDocument req;
     DeserializationError err = deserializeJson(req, input);
+    input = String();
     if (err) {
         CommsManager::sendError("SYS", "INVALID_JSON");
         return;
@@ -392,6 +398,18 @@ static void handleSessionLine(LinkId from, String rawInput) {
         CommsManager::sendEvent("SYS", "DISCONNECTED");
         endSerialSession(true);
         showDisplayMessage(1, "DISCONNECTED", "", 0);
+        return;
+    }
+
+    if (cmd == "CTAP" || cmd == "CTAP_CANCEL") {
+        uint32_t id = req["id"] | 0u;
+        if (!isBatchAttestationAvailable()) {
+            CommsManager::sendError("CTAP", "UNAVAILABLE");
+        } else if (cmd == "CTAP") {
+            ctapTunnelSubmit(id, req["data"] | "");
+        } else {
+            ctapTunnelCancel(id);
+        }
         return;
     }
 
@@ -470,6 +488,8 @@ static void handleSessionLine(LinkId from, String rawInput) {
 #endif
         cmds.add("FACTORY_RESET");
         cmds.add("UPDATE_PIN");
+        cmds.add("CTAP");
+        cmds.add("CTAP_CANCEL");
         cmds.add("BACKUP_EXPORT");
         cmds.add("BACKUP_IMPORT_BEGIN");
         cmds.add("BACKUP_IMPORT_CHUNK");
@@ -817,6 +837,7 @@ void cliTask(void *pvParameters) {
             CommsManager::sendEvent("SECURITY", "SESSION_EXPIRED");
             showDisplayMessage(1, "SESSION EXPIRED", "", 0);
         }
+        if (!authenticated && ctapTunnelBusy()) sessionActivityMs = millis();
         updateFingerprintAsync();
         relayBleEvents();
 #if FEATURE_BLE && FEATURE_OLED

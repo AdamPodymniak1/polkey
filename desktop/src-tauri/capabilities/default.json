@@ -1,0 +1,5 @@
+{
+  "identifier": "default",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "allow-snapshot", "allow-list-ports", "allow-connect", "allow-confirm-pairing", "allow-disconnect", "allow-forget-device", "allow-key-info", "allow-start-provider", "allow-stop-provider", "allow-answer-prompt"]
+}

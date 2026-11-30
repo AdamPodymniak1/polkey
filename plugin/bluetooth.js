@@ -4,6 +4,8 @@ var PolkeyBluetooth = {
     OUTPUT: "1f58e6da-7ced-4bae-9a84-469113d44da4",
     CHUNK: 180,
     ATTEMPTS: 6,
+    CONNECT_ATTEMPTS: 6,
+    CONNECT_PAUSE: 1000,
     MAX_LINE: 1048576,
 
     lineReader(onLine) {
@@ -32,24 +34,46 @@ var PolkeyBluetooth = {
     async open(onLine, onClose) {
         const device = await navigator.bluetooth.requestDevice({ filters: [{ services: [this.SERVICE] }] });
         let closed = false;
+        let established = false;
         let writing = Promise.resolve();
         const lost = () => {
-            if (closed) return;
+            if (closed || !established) return;
             closed = true;
             onClose();
         };
         device.addEventListener("gattserverdisconnected", lost);
 
-        try {
+        const subscribe = async () => {
             const server = await device.gatt.connect();
             const service = await server.getPrimaryService(this.SERVICE);
             const input = await service.getCharacteristic(this.INPUT);
             const output = await service.getCharacteristic(this.OUTPUT);
             const feed = this.lineReader(onLine);
-            output.addEventListener("characteristicvaluechanged", (event) => {
+            const received = (event) => {
                 if (!closed) feed(event.target.value);
-            });
-            await output.startNotifications();
+            };
+            output.addEventListener("characteristicvaluechanged", received);
+            try {
+                await output.startNotifications();
+            } catch (error) {
+                output.removeEventListener("characteristicvaluechanged", received);
+                throw error;
+            }
+            return input;
+        };
+
+        try {
+            let input;
+            for (let attempt = 1; !input; attempt++) {
+                try {
+                    input = await subscribe();
+                } catch (error) {
+                    if (device.gatt.connected) device.gatt.disconnect();
+                    if (attempt >= this.CONNECT_ATTEMPTS) throw error;
+                    await new Promise((resolve) => setTimeout(resolve, this.CONNECT_PAUSE));
+                }
+            }
+            established = true;
 
             const writeChunk = async (chunk) => {
                 for (let attempt = 1; ; attempt++) {

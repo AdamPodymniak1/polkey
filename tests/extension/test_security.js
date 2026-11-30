@@ -53,6 +53,7 @@ function loadDashboard(tabUrl, store = {}) {
     vm.createContext(context);
     vm.runInContext(read("security.js"), context);
     vm.runInContext(read("bluetooth.js"), context);
+    vm.runInContext(read("ctap-link.js"), context);
     vm.runInContext(read("dashboard.js"), context);
     vm.runInContext("var originalSendSecure = sendSecure; isConnected = true; authState = 'READY'; sendSecure = async (p) => { sent.push(p); };", context);
     const deliver = (message, sender) => {
@@ -216,10 +217,53 @@ async function startBluetooth(store) {
     return d;
 }
 
+async function retryTests() {
+    for (const [failures, expected] of [[0, true], [3, true], [5, true], [6, false]]) {
+        const context = { TextDecoder, TextEncoder, console, setTimeout };
+        vm.createContext(context);
+        vm.runInContext(read("bluetooth.js"), context);
+        vm.runInContext("PolkeyBluetooth.CONNECT_PAUSE = 5", context);
+        let attempts = 0;
+        let lost = 0;
+        let handler = null;
+        let listening = 0;
+        const characteristic = {
+            addEventListener() { listening++; },
+            removeEventListener() { listening--; },
+            startNotifications: async () => { if (attempts <= failures) throw new Error("not ready"); }
+        };
+        const gatt = {
+            connected: false,
+            async connect() {
+                attempts++;
+                if (attempts <= failures && attempts % 2) throw new Error("Connection attempt failed.");
+                this.connected = true;
+                return { getPrimaryService: async () => ({ getCharacteristic: async () => characteristic }) };
+            },
+            disconnect() { this.connected = false; setTimeout(() => handler(), 0); }
+        };
+        context.navigator = { bluetooth: { requestDevice: async () => ({ gatt, addEventListener: (name, f) => { handler = f; } }) } };
+        context.onClose = () => lost++;
+        let link = null;
+        try {
+            link = await vm.runInContext("PolkeyBluetooth.open(() => {}, onClose)", context);
+        } catch (error) {}
+        await new Promise((r) => setTimeout(r, 20));
+        check(`bluetooth connects after ${failures} failures`, !!link === expected && attempts === Math.min(failures + 1, 6) && lost === 0);
+        if (link) {
+            check(`bluetooth keeps one listener after ${failures} failures`, listening === 1);
+            gatt.connected = false;
+            handler();
+            check(`bluetooth reports a later loss after ${failures} failures`, lost === 1);
+        }
+    }
+}
+
 async function bluetoothTests() {
     const context = { TextDecoder, TextEncoder, console };
     vm.createContext(context);
     vm.runInContext(read("bluetooth.js"), context);
+    vm.runInContext(read("ctap-link.js"), context);
     const lines = [];
     context.collect = (line) => lines.push(line);
     const feed = vm.runInContext("PolkeyBluetooth.lineReader(collect)", context);
@@ -351,6 +395,7 @@ async function main() {
 
     await tunnelTests();
     await bluetoothTests();
+    await retryTests();
 
     console.log(`${passed} checks passed, ${failed} failed`);
     process.exit(failed ? 1 : 0);

@@ -1,4 +1,6 @@
-importScripts("security.js");
+importScripts("security.js", "webauthn/rp.js", "passkey-broker.js");
+
+PolkeyBroker.start();
 
 chrome.runtime.onInstalled.addListener(async () => {
     chrome.contextMenus.create({

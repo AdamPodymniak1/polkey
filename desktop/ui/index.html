@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Polkey</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <h1>Polkey</h1>
+    <div id="status">Not connected</div>
+    <div id="error" role="alert"></div>
+
+    <section id="prompt" class="hidden">
+        <div id="promptText"></div>
+        <form id="pinForm" class="hidden" autocomplete="off">
+            <input type="password" id="pin" placeholder="PIN of the key" autocomplete="off">
+            <button type="submit" class="primary">Continue</button>
+        </form>
+        <div id="accounts" class="hidden"></div>
+        <button id="promptCancel" class="hidden">Cancel</button>
+    </section>
+
+    <section id="pairing" class="hidden">
+        <div id="pairingMessage"></div>
+        <div id="pairingCode"></div>
+        <button id="pairingConfirm" class="primary">Codes match, pair</button>
+        <button id="pairingReject">Cancel</button>
+    </section>
+
+    <section id="connectSection">
+        <h2>Connect</h2>
+        <button id="connectBluetooth" class="primary">Connect over Bluetooth</button>
+        <div class="row">
+            <select id="ports" aria-label="Serial port"></select>
+            <button id="refreshPorts" title="Refresh the port list">Refresh</button>
+        </div>
+        <button id="connectUsb">Connect over USB</button>
+    </section>
+
+    <section id="connected" class="hidden">
+        <button id="disconnect">Disconnect</button>
+        <dl id="info"></dl>
+    </section>
+
+    <section id="providerSection">
+        <h2>Passkey provider</h2>
+        <p id="providerText"></p>
+        <button id="providerStart" class="primary">Turn on</button>
+        <button id="providerStop" class="hidden">Turn off</button>
+    </section>
+
+    <button id="forget" class="hidden">Forget the paired key</button>
+    <script src="main.js"></script>
+</body>
+</html>

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Polkey passkey</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 18px; background: #121212; color: #e0e0e0; }
+        h1 { font-size: 18px; margin: 0 0 6px; }
+        #site { font-size: 15px; color: #00ffff; word-break: break-all; margin-bottom: 4px; }
+        #detail { font-size: 12px; color: #999; margin-bottom: 14px; word-break: break-all; }
+        #status { min-height: 22px; margin: 12px 0; font-weight: bold; color: #ffaa00; }
+        button { padding: 9px 12px; cursor: pointer; background: #2a2a2a; color: #fff; border: 1px solid #444; border-radius: 4px; width: 100%; margin-bottom: 8px; font-weight: bold; }
+        button.primary { background: #006666; border-color: #008888; }
+        input { width: 100%; box-sizing: border-box; padding: 8px; margin-bottom: 8px; background: #222; color: #fff; border: 1px solid #444; border-radius: 4px; }
+        .hidden { display: none; }
+    </style>
+</head>
+<body>
+    <h1 id="title">Passkey</h1>
+    <div id="site"></div>
+    <div id="detail"></div>
+    <div id="status"></div>
+    <form id="pinForm" class="hidden" autocomplete="off">
+        <input type="password" id="pin" placeholder="PIN of the key" autocomplete="off">
+        <button type="submit" class="primary">Continue</button>
+    </form>
+    <div id="accounts" class="hidden"></div>
+    <button id="connect" class="hidden primary">Connect the key in the terminal tab</button>
+    <button id="use" class="primary">Use Polkey</button>
+    <button id="browser">Use another passkey (browser)</button>
+    <button id="cancel">Cancel</button>
+
+    <script src="security.js"></script>
+    <script src="webauthn/cbor.js"></script>
+    <script src="webauthn/rp.js"></script>
+    <script src="webauthn/ctap.js"></script>
+    <script src="webauthn/webauthn.js"></script>
+    <script src="webauthn/provider.js"></script>
+    <script src="passkey.js"></script>
+</body>
+</html>

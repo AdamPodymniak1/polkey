@@ -18,6 +18,7 @@ String encryptMsg(const String &plainText);
 String decryptMsg(const String &encryptedPayload);
 bool processHandshake(const String &browserPubKeyHex);
 void closeTunnel();
+uint32_t tunnelEpoch();
 String tunnelPairingCode(const uint8_t *identityPublic65);
 
 String generateRandomPassword(size_t length = 16);

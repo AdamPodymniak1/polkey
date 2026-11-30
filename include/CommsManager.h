@@ -7,6 +7,7 @@
 class CommsManager {
 public:
     static void sendEvent(const String& module, const String& event, JsonDocument* data = nullptr);
+    static bool sendEventInTunnel(uint32_t epoch, const String& module, const String& event, JsonDocument* data);
     static void sendError(const String& module, const String& errCode, const String& message = "");
 };
 

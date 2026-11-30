@@ -1,0 +1,32 @@
+[package]
+name = "polkey-core"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["serial", "ble"]
+serial = ["dep:serialport"]
+ble = ["dep:btleplug", "dep:futures", "dep:uuid"]
+
+[dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+cbc = { version = "0.1", features = ["alloc"] }
+base64 = "0.22"
+ciborium = "0.2"
+hex = "0.4"
+hmac = "0.12"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+serialport = { version = "4", optional = true, default-features = false }
+btleplug = { version = "0.13", optional = true }
+futures = { version = "0.3", optional = true }
+uuid = { version = "1", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "test-util", "time"] }

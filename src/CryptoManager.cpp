@@ -45,6 +45,8 @@ static uint8_t tunnelRxKey[32] = {0};
 static uint64_t tunnelTxCounter = 0;
 static uint64_t tunnelRxCounter = 0;
 static bool tunnelRxStarted = false;
+static byte hexPairValue(const char *pair);
+static volatile uint32_t tunnelEpochCounter = 0;
 
 SecureTerminal Terminal;
 
@@ -99,7 +101,12 @@ void closeTunnel() {
   tunnelTxCounter = 0;
   tunnelRxCounter = 0;
   tunnelRxStarted = false;
+  tunnelEpochCounter = tunnelEpochCounter + 1;
   if (terminalMutex != NULL) xSemaphoreGive(terminalMutex);
+}
+
+uint32_t tunnelEpoch() {
+  return tunnelEpochCounter;
 }
 
 static void sendHandshakeLine(const String &line, bool openTunnel) {
@@ -145,11 +152,10 @@ String decryptMsg(const String &payload) {
   if (c1 == -1 || c2 == -1) return "";
 
   String ivHex = payload.substring(c1 + 1, c2);
-  String dataHex = payload.substring(c2 + 1);
 
   if (ivHex.length() != 24) return ""; 
 
-  size_t dataLen = dataHex.length() / 2;
+  size_t dataLen = (payload.length() - (unsigned)(c2 + 1)) / 2;
   if (dataLen < 16) return "";
 
   byte iv[12];
@@ -161,7 +167,8 @@ String decryptMsg(const String &payload) {
   byte *full = (byte *)malloc(dataLen);
   if (!full) return "";
 
-  fromHex(dataHex, full, dataLen);
+  const char *dataHex = payload.c_str() + c2 + 1;
+  for (size_t i = 0; i < dataLen; i++) full[i] = hexPairValue(dataHex + 2 * i);
 
   size_t cipherLen = dataLen - 16;
   byte *tag = full + cipherLen;

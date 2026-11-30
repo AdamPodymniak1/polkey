@@ -4,10 +4,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum FidoTransportId { FIDO_TRANSPORT_USB = 0, FIDO_TRANSPORT_BLE = 1 };
+enum FidoTransportId { FIDO_TRANSPORT_USB = 0, FIDO_TRANSPORT_BLE = 1, FIDO_TRANSPORT_TUNNEL = 2 };
+const int FIDO_TRANSPORT_COUNT = 3;
 enum FidoTouchClass { FIDO_TOUCH_NONE = 0, FIDO_TOUCH_SELECTION = 1, FIDO_TOUCH_OPERATION = 2 };
 
 FidoTouchClass fidoClassifyCtap2(const uint8_t *request, size_t length);
+uint64_t fidoClientPinSubcommand(const uint8_t *body, size_t length);
 FidoTouchClass fidoClassifyU2f(const uint8_t *apdu, size_t length);
 
 class TransportArbiter {
@@ -24,7 +26,7 @@ private:
         FidoTouchClass touch = FIDO_TOUCH_NONE;
     };
 
-    Slot slots[2];
+    Slot slots[FIDO_TRANSPORT_COUNT];
 };
 
 #endif

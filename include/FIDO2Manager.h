@@ -65,6 +65,7 @@ public:
     void processCborCommand(uint32_t channel, uint8_t* data, uint16_t len);
     void poll();
     void pollBle();
+    void pollTunnel();
     bool interrupted(uint32_t channel);
     void _onOutput(uint8_t report_id, const uint8_t* buffer, uint16_t len) override;
     void processU2fCommand(uint32_t channel, uint8_t* data, uint16_t len);

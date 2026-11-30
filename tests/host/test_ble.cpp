@@ -1,5 +1,6 @@
 #include "CtapBle.h"
 #include "TransportArbiter.h"
+#include "CtapTunnel.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -247,6 +248,78 @@ static void test_two_selections_do_not_cancel_each_other() {
     EXPECT(!arbiter.admit(FIDO_TRANSPORT_USB, FIDO_TOUCH_OPERATION) && arbiter.conflicted(FIDO_TRANSPORT_BLE));
 }
 
+static void test_the_tunnel_is_a_third_transport() {
+    TransportArbiter arbiter;
+    EXPECT(arbiter.admit(FIDO_TRANSPORT_TUNNEL, FIDO_TOUCH_OPERATION));
+    EXPECT(!arbiter.admit(FIDO_TRANSPORT_USB, FIDO_TOUCH_NONE) && !arbiter.conflicted(FIDO_TRANSPORT_TUNNEL));
+    EXPECT(!arbiter.admit(FIDO_TRANSPORT_BLE, FIDO_TOUCH_OPERATION) && arbiter.conflicted(FIDO_TRANSPORT_TUNNEL));
+    arbiter.finish(FIDO_TRANSPORT_TUNNEL);
+    EXPECT(arbiter.admit(FIDO_TRANSPORT_USB, FIDO_TOUCH_OPERATION));
+    EXPECT(!arbiter.admit(FIDO_TRANSPORT_TUNNEL, FIDO_TOUCH_OPERATION) && arbiter.conflicted(FIDO_TRANSPORT_USB));
+    EXPECT(!arbiter.active(FIDO_TRANSPORT_TUNNEL));
+}
+
+static CtapTunnelVerdict verdict(const Bytes &request) {
+    std::vector<uint8_t> exact(request);
+    return ctapTunnelCheck(exact.data(), exact.size());
+}
+
+static void test_the_tunnel_passes_only_sign_in_commands() {
+    EXPECT(ctapTunnelCheck(nullptr, 0) == CTAP_TUNNEL_BAD_REQUEST);
+    EXPECT(verdict({0x04}) == CTAP_TUNNEL_OK && verdict({0x08}) == CTAP_TUNNEL_OK && verdict({0x0B}) == CTAP_TUNNEL_OK);
+    EXPECT(verdict({0x04, 0xA0}) == CTAP_TUNNEL_BAD_REQUEST);
+    EXPECT(verdict({0x01}) == CTAP_TUNNEL_BAD_REQUEST && verdict({0x01, 0xA0}) == CTAP_TUNNEL_OK);
+    EXPECT(verdict({0x02, 0xA0}) == CTAP_TUNNEL_OK);
+    for (uint8_t sub : {1, 2, 5, 6, 7, 9}) EXPECT(verdict({0x06, 0xA2, 0x01, 0x01, 0x02, sub}) == CTAP_TUNNEL_OK);
+    for (uint8_t sub : {0, 3, 4, 8, 10}) EXPECT(verdict({0x06, 0xA2, 0x01, 0x01, 0x02, sub}) == CTAP_TUNNEL_NOT_ALLOWED);
+    EXPECT(verdict({0x06}) == CTAP_TUNNEL_NOT_ALLOWED);
+    for (uint64_t sub = 0; sub < 64; sub++) {
+        EXPECT(ctapTunnelPinSubcommandAllowed(sub) == (sub == 1 || sub == 2 || sub == 5 || sub == 6 || sub == 7 || sub == 9));
+    }
+    EXPECT(!ctapTunnelPinSubcommandAllowed(0x100000001ull) && !ctapTunnelPinSubcommandAllowed(~0ull));
+    for (uint8_t command : {0x07, 0x09, 0x0A, 0x0C, 0x0D, 0x40, 0x41, 0x00, 0xFF}) {
+        EXPECT(verdict({command, 0xA0}) == CTAP_TUNNEL_NOT_ALLOWED);
+    }
+    Bytes large(CTAP_TUNNEL_MAX_REQUEST, 0);
+    large[0] = 0x01;
+    EXPECT(verdict(large) == CTAP_TUNNEL_OK);
+    large.push_back(0);
+    EXPECT(verdict(large) == CTAP_TUNNEL_TOO_LARGE);
+    srand(3);
+    for (int i = 0; i < 200000; i++) {
+        Bytes request(1 + rand() % 24);
+        for (uint8_t &byte : request) byte = (uint8_t)rand();
+        if (rand() % 2) request[0] = 0x06;
+        CtapTunnelVerdict result = verdict(request);
+        if (result == CTAP_TUNNEL_OK) {
+            uint8_t command = request[0];
+            EXPECT(command == 1 || command == 2 || command == 4 || command == 6 || command == 8 || command == 0x0B);
+        }
+    }
+}
+
+static void test_the_tunnel_holds_one_request_until_it_is_released() {
+    CtapTunnelSlot slot;
+    uint8_t first[2] = {0x01, 0xA0};
+    CtapTunnelRequest request;
+    request.id = 7;
+    request.epoch = 3;
+    request.data = first;
+    request.length = sizeof(first);
+    CtapTunnelRequest out;
+    EXPECT(!slot.occupied() && !slot.take(out) && !slot.cancel(7) && slot.cancelled(3));
+    EXPECT(slot.submit(request));
+    EXPECT(slot.occupied() && !slot.submit(request));
+    EXPECT(slot.take(out) && out.id == 7 && out.data == first && out.length == 2);
+    EXPECT(!slot.take(out) && !slot.cancelled(3) && slot.cancelled(4));
+    EXPECT(!slot.cancel(8) && !slot.cancelled(3));
+    EXPECT(slot.cancel(7) && slot.cancelled(3));
+    slot.release();
+    EXPECT(!slot.occupied() && slot.current().data == nullptr);
+    EXPECT(slot.submit(request) && !slot.cancelled(3));
+    EXPECT(slot.cancel(7) && slot.take(out) && slot.cancelled(3));
+}
+
 int main() {
     RUN(test_fragments_follow_the_specification_example);
     RUN(test_every_size_survives_a_round_trip);
@@ -262,6 +335,9 @@ int main() {
     RUN(test_requests_are_classified_by_their_use_of_touch);
     RUN(test_only_one_transport_is_served);
     RUN(test_two_selections_do_not_cancel_each_other);
+    RUN(test_the_tunnel_is_a_third_transport);
+    RUN(test_the_tunnel_passes_only_sign_in_commands);
+    RUN(test_the_tunnel_holds_one_request_until_it_is_released);
     printf("%d assertions passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

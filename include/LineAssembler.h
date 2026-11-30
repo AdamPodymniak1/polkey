@@ -12,6 +12,7 @@ public:
     void expire(uint32_t now);
     void reset();
     const std::string &line() const { return completed; }
+    void release() { std::string().swap(completed); }
 
 private:
     size_t maxLength;

@@ -2,7 +2,7 @@
 
 > Swiss Knife for all your cybersecurity needs
 
-Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32-S3. It serves as a secure password vault, a FIDO2/WebAuthn authenticator (passes open-source FIDO2 compliance tests, not FIDO Certified), and a TOTP generator, over USB and optionally over Bluetooth LE, with a browser extension and an Android app. Featuring biometric authentication, True Random Number Generation (TRNG), AES-GCM encryption, and cutting-edge Post-Quantum Cryptography (ML-DSA), Polkey provides enterprise-grade security in a portable, self-contained hardware token.
+Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32-S3. It serves as a secure password vault, a FIDO2/WebAuthn authenticator (passes open-source FIDO2 compliance tests, not FIDO Certified), and a TOTP generator, over USB and optionally over Bluetooth LE, with a browser extension, an Android app and a desktop app for Windows and Linux. The extension and the desktop app can act as a passkey provider, so passkeys work over Bluetooth too. Featuring biometric authentication, True Random Number Generation (TRNG), AES-GCM encryption, and cutting-edge Post-Quantum Cryptography (ML-DSA), Polkey provides enterprise-grade security in a portable, self-contained hardware token.
 
 ---
 
@@ -11,6 +11,9 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 ### Chrome Extension Integration
 
 * **WebSerial and Web Bluetooth Link:** Establishes an authenticated, encrypted connection with the ESP32-S3 board through `dashboard.html`, over USB (Web Serial) or Bluetooth LE (Web Bluetooth). The device signs the ECDH P-256 key exchange with its own identity key, the extension remembers that key after you compare the pairing code shown on the OLED, and every message is protected with AES-256-GCM with separate keys and counters per direction.
+
+
+* **Passkey Provider:** With **Use Polkey for passkeys on websites** turned on, website registration and sign-in go to the key through the extension's encrypted tunnel, over USB or Bluetooth. A window shows the site, asks for the key's PIN (or fingerprint) and lets you choose the account, or hand the request back to the browser. See [Passkeys over Bluetooth](#passkeys-over-bluetooth).
 
 
 * **Context Menu Autofill:** Right-click context menu options to autofill saved credentials or automatically generate and save new passwords for the active domain.
@@ -31,7 +34,7 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 
 ### Advanced Cryptography & FIDO2
 
-* **FIDO2 & WebAuthn:** Supports MakeCredential and GetAssertion flows, Resident Passkeys, and the CTAP2 HID protocol. Passes the open-source [`solokeys/fido2-tests`](https://github.com/solokeys/fido2-tests) compliance suite (194 passed, 8 skipped as Trezor- or NFC-only; run on 2026-11-29 with the `pm-fp-oled-test` build, which simulates user presence, using a locally adjusted copy of the suite). It is **not certified** by the FIDO Alliance and has not been run against the official FIDO Alliance Conformance Tools.
+* **FIDO2 & WebAuthn:** Supports MakeCredential and GetAssertion flows, Resident Passkeys, and the CTAP2 HID protocol. Passes the open-source [`solokeys/fido2-tests`](https://github.com/solokeys/fido2-tests) compliance suite (194 passed, 8 skipped as Trezor- or NFC-only; run on 2026-11-30 with the `pm-fp-oled-test` build, which simulates user presence, using a locally adjusted copy of the suite). It is **not certified** by the FIDO Alliance and has not been run against the official FIDO Alliance Conformance Tools.
 
 
 * **Post-Quantum Ready:** Implements ML-DSA (44, 65, 87) alongside standard algorithms (ES256, Ed25519, RS256), using [mldsa-native](https://github.com/pq-code-package/mldsa-native) v2.1.0 in its reduced-RAM mode, so it works with Bluetooth enabled. Only a 32-byte seed is stored per ML-DSA credential.
@@ -54,7 +57,20 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 
 * **FIDO2/U2F over BLE:** The CTAP 2.1 Bluetooth transport (service `0xFFFD`). LE Secure Connections with a passkey shown on the key, bonding, pairing only in a 60-second window, at most three paired devices, private addresses. Bluetooth is **off by default**.
 * **Password manager over BLE:** The same JSON protocol and encrypted tunnel as over USB, on a separate GATT service. One session at a time, USB takes priority. Factory reset, the first PIN and the FIDO reset work over USB only.
-* **Operating system support:** The password manager works over Bluetooth in the extension and the Android app. **Android 14 and Windows 11 do not offer Bluetooth security keys in their sign-in dialogs**, so use USB for FIDO logins there.
+* **Operating system support:** The password manager works over Bluetooth in the extension and the Android app. **Android 14 and Windows 11 do not offer Bluetooth security keys in their sign-in dialogs.** On a computer a passkey provider replaces them (below); on Android use USB for FIDO logins.
+
+
+### Passkeys over Bluetooth
+
+Browsers and operating systems do not let programs use the key's FIDO Bluetooth service, so the providers carry CTAP2 inside the same authenticated tunnel as the password manager (`CTAP` and `CTAP_CANCEL` commands; makeCredential, getAssertion, getInfo, clientPIN token operations, getNextAssertion and selection only; no vault login needed). The private keys never leave the device, and registration and sign-in still need a touch.
+
+| Provider | Where it works |
+|---|---|
+| Browser extension | websites in Chromium-based browsers; off by default |
+| Desktop app on Windows 11 | browsers and programs that use the Windows passkey dialog |
+| Desktop app on Linux | programs that support USB security keys, through a virtual key |
+
+Signing in to the operating system itself is not supported. Any program that can open the key's serial port, or a paired Bluetooth device, can send these requests, so touch only for operations you started.
 
 
 ### Secure Vault & Storage
@@ -106,6 +122,9 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 5. **Bluetooth:** Set a PIN over USB, then enable Bluetooth in the extension or the app (the key restarts) and open pairing. Pair the phone or computer with the code shown on the OLED. On builds with a display you can also hold the button on **GPIO15** for 3 seconds and confirm with a touch. The serial commands are `BLE_STATUS`, `BLE_ENABLE`, `BLE_DISABLE`, `BLE_PAIR` and `BLE_FORGET`. Every reset removes the pairings and turns Bluetooth off.
 
 
+6. **Passkeys:** Turn the provider on in the extension popup (reload pages that were already open), connect in the terminal tab, then register or sign in on a website and choose **Use Polkey** in the window that opens. Browsers may list the key as an unknown Bluetooth device, because it advertises no name outside pairing. Connecting over Bluetooth can take from a few seconds to a few minutes with some adapters; the connection is retried automatically.
+
+
 
 ---
 
@@ -121,6 +140,31 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 6. Click the extension icon in your browser toolbar, then click **Open Hardware Terminal** to connect your ESP32-S3 board over WebSerial, or **Connect over Bluetooth** after pairing the key in the system Bluetooth settings.
 
 
+
+---
+
+## Desktop App
+
+The app in `desktop/` (Rust and Tauri 2, English interface) connects to the key over USB or Bluetooth and offers it to the system as a passkey provider. Pair the key in the system Bluetooth settings first, connect, compare the pairing code, then click **Turn on**.
+
+**Windows 11.** The app registers as a Windows passkey plugin. Turn on developer mode, then install it as a package and enable **Polkey** under Settings > Accounts > Passkeys > Advanced options:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File desktop\windows\install.ps1 -Executable <path to polkey-desktop.exe>
+```
+
+Add `-Remove` to uninstall. Turn the extension's provider off while you use the app, otherwise the extension takes browser requests first. Windows lists in its picker the passkeys created through the app.
+
+**Linux.** The app creates a virtual FIDO HID key through `/dev/uhid`. Give your user access with the rule in `desktop/linux/70-polkey-uhid.rules` and the `polkey` group, then run `sudo modprobe uhid`. Note that members of that group can create any virtual input device, including keyboards. This part has been tested only through a test socket, not on a real `/dev/uhid`.
+
+**Building.**
+
+```bash
+cd desktop
+cargo test -p polkey-core
+cargo build --release -p polkey-desktop          # Linux: needs GTK 3, WebKitGTK 4.1 and D-Bus development packages
+XWIN_ACCEPT_LICENSE=1 cargo xwin build --release --target x86_64-pc-windows-msvc -p polkey-desktop
+```
 
 ---
 
@@ -364,6 +408,7 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 ### Bluetooth & Mobile
 * [x] **Bluetooth LE:** FIDO2/U2F transport and the password manager channel.
 * [x] **Android App:** Vault, passkeys, TOTP, settings, backups and autofill over USB and Bluetooth.
+* [x] **Passkeys over Bluetooth on the computer:** CTAP2 through the encrypted tunnel, with a provider in the browser extension and a desktop app (Windows passkey plugin, Linux virtual security key).
 
 ## Pending Roadmap & Future Tasks
 
@@ -372,7 +417,8 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 * [x] **Rethinking communication with ESP32:** Adding better communication protocols (instead of simple text).
 * [x] **Custom PCB:** Design a custom Printed Circuit Board (PCB).
 * [ ] **Browser Extension Security:** Audit the browser extension pipeline against malicious script injections and clickjacking vectors.
-* [ ] **Passkeys over Bluetooth on Android and Windows 11:** Their sign-in dialogs offer security keys over USB or NFC only. A passkey provider (an Android credential provider in the app, and a Windows 11 passkey plugin) could talk to the key over Bluetooth itself; on Windows the firmware would also need to carry CTAP over its own GATT service, because ordinary programs cannot access the FIDO service.
+* [ ] **Passkeys over Bluetooth on Android:** The sign-in dialog offers security keys over USB or NFC only. An Android credential provider in the app could carry CTAP2 through the tunnel.
+* [ ] **Linux virtual key:** Check the desktop app with a real `/dev/uhid`.
 
 ---
 

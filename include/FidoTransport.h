@@ -4,6 +4,7 @@
 #include "TransportArbiter.h"
 
 const uint32_t FIDO_BLE_CHANNEL = 0xFFFFFFFE;
+const uint32_t FIDO_TUNNEL_CHANNEL = 0xFFFFFFFD;
 
 bool fidoTransportAdmit(FidoTransportId transport, FidoTouchClass touch);
 void fidoTransportFinish(FidoTransportId transport);

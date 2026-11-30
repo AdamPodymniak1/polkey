@@ -30,7 +30,7 @@ validate: test_ctap_validate
 test_security_logic: test_security_logic.cpp ../../src/TouchArbiter.cpp ../../src/PinTokens.cpp ../../src/PasswordGenerator.cpp ../../include/TouchArbiter.h ../../include/PinTokens.h ../../include/PinThrottle.h ../../include/PasswordGenerator.h
 	$(CXX) -std=c++17 -g -O1 -Wall -Wextra -I../../include $(SAN) $(filter %.cpp,$^) -o $@ -lcrypto
 
-test_ble: test_ble.cpp ../../src/CtapBle.cpp ../../src/TransportArbiter.cpp ../../src/CborEngine.cpp ../../include/CtapBle.h ../../include/TransportArbiter.h
+test_ble: test_ble.cpp ../../src/CtapBle.cpp ../../src/TransportArbiter.cpp ../../src/CborEngine.cpp ../../src/CtapTunnel.cpp ../../include/CtapBle.h ../../include/TransportArbiter.h ../../include/CtapTunnel.h
 	$(CXX) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
 ble: test_ble

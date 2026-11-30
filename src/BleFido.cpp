@@ -433,8 +433,8 @@ static void startAdvertising(bool pairing) {
     struct ble_gap_adv_params parameters = {};
     parameters.conn_mode = BLE_GAP_CONN_MODE_UND;
     parameters.disc_mode = pairing ? BLE_GAP_DISC_MODE_GEN : BLE_GAP_DISC_MODE_NON;
-    parameters.itvl_min = pairing ? 160 : 800;
-    parameters.itvl_max = pairing ? 240 : 960;
+    parameters.itvl_min = 160;
+    parameters.itvl_max = 240;
     if (ble_gap_adv_start(ownAddressType, NULL, BLE_HS_FOREVER, &parameters, onGapEvent, NULL) == 0) {
         advertisingForPairing = pairing;
     }
