@@ -432,7 +432,6 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 * [x] **Rethinking communication with ESP32:** Adding better communication protocols (instead of simple text).
 * [x] **Custom PCB:** Design a custom Printed Circuit Board (PCB).
 * [ ] **Browser Extension Security:** Audit the browser extension pipeline against malicious script injections and clickjacking vectors.
-* [ ] **Passkeys in apps without a verified domain:** Serving them needs the domain's `assetlinks.json`, without giving the Polkey app network access.
 
 ---
 
