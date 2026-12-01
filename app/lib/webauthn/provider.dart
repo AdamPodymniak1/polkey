@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import '../protocol/tunnel.dart';
 import 'cbor.dart';
 import 'ctap.dart';
+import 'rp.dart';
 
 const Map<String, int> _protectionPolicies = {
   'userVerificationOptional': 1,
@@ -58,6 +59,14 @@ List<Uint8List> _descriptors(Object? list, String name) {
   ];
 }
 
+int? _integer(Object? value) {
+  if (value is int) return value;
+  if (value is double) {
+    return value.isFinite && value == value.truncateToDouble() ? value.toInt() : null;
+  }
+  return value is String ? int.tryParse(value) : null;
+}
+
 class CreationRequest {
   CreationRequest(Map<String, dynamic> options) {
     challenge = fromBase64Url(options['challenge'], 'challenge');
@@ -85,7 +94,7 @@ class CreationRequest {
     algorithms = [
       if (listed is List)
         for (final entry in listed)
-          if (entry is Map && entry['type'] == 'public-key' && entry['alg'] is int) entry['alg'] as int
+          if (entry is Map && entry['type'] == 'public-key') ?_integer(entry['alg'])
     ];
     if (listed is! List || listed.isEmpty) algorithms = [-7, -257];
     exclude = _descriptors(options['excludeCredentials'], 'excluded credential');
@@ -127,10 +136,44 @@ class AssertionRequest {
 }
 
 class PasskeyContext {
-  const PasskeyContext({required this.rpId, required this.origin, this.clientDataHash});
+  const PasskeyContext(
+      {required this.rpId,
+      required this.origin,
+      this.clientDataHash,
+      this.packageName,
+      this.appName});
+
+  factory PasskeyContext.fromRequest(
+      Map<String, dynamic> request, String? requestedRpId, PublicSuffixList list) {
+    final origin = request['origin'] as String;
+    final packageName = request['packageName'] as String?;
+    if (packageName == null) {
+      final rpId = resolveRpId(requestedRpId, origin, list);
+      if (rpId == null) {
+        throw const PasskeyException(
+            'SecurityError', 'The site may not use this relying party identifier.');
+      }
+      return PasskeyContext(
+          rpId: rpId, origin: origin, clientDataHash: request['clientDataHash'] as Uint8List?);
+    }
+    final appName = request['appName'] as String? ?? packageName;
+    final domains = {for (final domain in request['domains'] as List? ?? const []) '$domain'};
+    final rpId = resolveAppRpId(requestedRpId, domains, list);
+    if (rpId == null) {
+      throw PasskeyException(
+          'SecurityError',
+          requestedRpId == null
+              ? '$appName did not name the domain of the passkey.'
+              : 'Android has not verified that $appName belongs to $requestedRpId.');
+    }
+    return PasskeyContext(rpId: rpId, origin: origin, packageName: packageName, appName: appName);
+  }
+
   final String rpId;
   final String origin;
   final Uint8List? clientDataHash;
+  final String? packageName;
+  final String? appName;
 }
 
 class AuthenticatorData {
@@ -249,12 +292,13 @@ class PasskeyProvider {
         : PasskeyException(known.$1, known.$2);
   }
 
-  Uint8List _clientData(String type, Uint8List challenge, String origin) =>
+  Uint8List _clientData(String type, Uint8List challenge, PasskeyContext context) =>
       Uint8List.fromList(utf8.encode(jsonEncode({
         'type': type,
         'challenge': toBase64Url(challenge),
-        'origin': origin,
+        'origin': context.origin,
         'crossOrigin': false,
+        if (context.packageName != null) 'androidPackageName': context.packageName,
       })));
 
   Future<_Authorisation> _pin(int permissions, String rpId, Uint8List hash) async {
@@ -367,10 +411,10 @@ class PasskeyProvider {
   }
 
   Future<Map<String, Object?>> _create(CreationRequest request, PasskeyContext context) async {
-    if (request.attachment == 'platform') {
+    if (request.attachment == 'platform' && context.packageName == null) {
       throw const PasskeyException('NotSupportedError', 'A platform authenticator was requested');
     }
-    final clientData = _clientData('webauthn.create', request.challenge, context.origin);
+    final clientData = _clientData('webauthn.create', request.challenge, context);
     final hash = context.clientDataHash ?? sha256(clientData);
     final info = await client.info();
     final algorithms = request.algorithms.where(info.algorithms.contains).toList();
@@ -483,7 +527,7 @@ class PasskeyProvider {
   }
 
   Future<Map<String, Object?>> _get(AssertionRequest request, PasskeyContext context) async {
-    final clientData = _clientData('webauthn.get', request.challenge, context.origin);
+    final clientData = _clientData('webauthn.get', request.challenge, context);
     final hash = context.clientDataHash ?? sha256(clientData);
     final info = await client.info();
     final groups = _batches(info, request.allow);

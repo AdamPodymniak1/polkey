@@ -47,6 +47,13 @@ String? originHost(String origin) {
   return host == 'localhost' || host.endsWith('.localhost') ? host : null;
 }
 
+String? resolveAppRpId(String? requested, Set<String> verified, PublicSuffixList list) {
+  if (requested == null || !_domain.hasMatch(requested) || _isAddress(requested)) return null;
+  if (!verified.contains(requested)) return null;
+  final suffix = list.publicSuffix(requested);
+  return requested != suffix && requested.endsWith('.$suffix') ? requested : null;
+}
+
 String? resolveRpId(String? requested, String origin, PublicSuffixList list) {
   final host = originHost(origin);
   if (host == null) return null;

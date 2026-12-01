@@ -106,24 +106,18 @@ class _PasskeyScreenState extends State<PasskeyScreen> implements PasskeyUi {
             '${request?['error'] ?? 'No request was received.'}');
       }
       final options = jsonDecode(request['json'] as String) as Map<String, dynamic>;
-      final origin = request['origin'] as String;
       final creating = request['kind'] == 'create';
       final creation = creating ? CreationRequest(options) : null;
       final assertion = creating ? null : AssertionRequest(options);
       final text = await (widget.suffixList ??
           () => rootBundle.loadString('assets/public_suffix_list.txt'))();
-      final rpId = resolveRpId(creation?.requestedRpId ?? assertion?.requestedRpId, origin,
-          PublicSuffixList.parse(text));
-      if (rpId == null) {
-        throw const PasskeyException(
-            'SecurityError', 'The site may not use this relying party identifier.');
-      }
+      final target = PasskeyContext.fromRequest(request,
+          creation?.requestedRpId ?? assertion?.requestedRpId, PublicSuffixList.parse(text));
       if (!mounted) return;
       setState(() {
         _creation = creation;
         _assertion = assertion;
-        _context = PasskeyContext(
-            rpId: rpId, origin: origin, clientDataHash: request['clientDataHash'] as Uint8List?);
+        _context = target;
       });
       if (session.connected) {
         _onSession();
@@ -308,6 +302,9 @@ class _PasskeyScreenState extends State<PasskeyScreen> implements PasskeyUi {
   }
 
   Widget _target(PasskeyContext request) {
+    final source = request.packageName == null
+        ? request.origin
+        : 'app ${request.appName} (${request.packageName})';
     final busy = _failure == null &&
         _pinRequest == null &&
         _accountRequest == null &&
@@ -328,9 +325,7 @@ class _PasskeyScreenState extends State<PasskeyScreen> implements PasskeyUi {
                     style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
                 const SizedBox(height: 2),
                 Text(
-                    _creation != null
-                        ? '${request.origin}, account ${_creation!.userName}'
-                        : request.origin,
+                    _creation != null ? '$source, account ${_creation!.userName}' : source,
                     style: const TextStyle(fontSize: 11, color: PolkeyColors.mute)),
               ],
             ),

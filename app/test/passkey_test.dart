@@ -161,6 +161,70 @@ void main() {
     }
   });
 
+  test('apps need a domain verified by Android', () {
+    String? check(String? rp, Set<String> verified) => resolveAppRpId(rp, verified, list);
+    expect(check('www.kayak.pl', {'www.kayak.pl', 'kay.ac'}), 'www.kayak.pl');
+    for (final (rp, verified) in [
+      (null, {'example.com'}), ('example.com', <String>{}),
+      ('example.com', {'www.example.com'}), ('www.example.com', {'example.com'}),
+      ('example.com', {'*.example.com'}), ('com', {'com'}), ('co.uk', {'co.uk'}),
+      ('github.io', {'github.io'}), ('localhost', {'localhost'}), ('1.1.1.1', {'1.1.1.1'}),
+      ('Example.com', {'Example.com'}), ('example.com/', {'example.com/'}),
+    ]) {
+      expect(check(rp, verified), isNull, reason: '$rp with $verified');
+    }
+  });
+
+  test('algorithm numbers are read however a server writes them', () {
+    final request = CreationRequest(jsonDecode(
+        '{"challenge":"AAAA","rp":{"id":"example.com"},"user":{"id":"AAAA","name":"u"},'
+        '"pubKeyCredParams":[{"type":"public-key","alg":-7.0},{"type":"public-key","alg":-257},'
+        '{"type":"public-key","alg":"-8"},{"type":"public-key","alg":-7.5},'
+        '{"type":"public-key","alg":true},{"type":"other","alg":-48}]}') as Map<String, dynamic>);
+    expect(request.algorithms, [-7, -257, -8]);
+    expect(request.algorithms, everyElement(isA<int>()));
+  });
+
+  group('requests', () {
+    const appOrigin = 'android:apk-key-hash:47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU';
+    final hash = Uint8List(32);
+    Map<String, dynamic> fromApp(List<String> domains) => {
+          'origin': appOrigin,
+          'packageName': 'com.example.app',
+          'appName': 'Example',
+          'domains': domains,
+          'clientDataHash': hash,
+        };
+
+    test('a browser keeps its hash', () {
+      final context = PasskeyContext.fromRequest(
+          {'origin': origin, 'clientDataHash': hash}, 'example.com', list);
+      expect(context.clientDataHash, hash);
+      expect(context.packageName, isNull);
+    });
+
+    test('an app cannot supply its own hash', () {
+      final context =
+          PasskeyContext.fromRequest(fromApp(['example.com']), 'example.com', list);
+      expect(context.clientDataHash, isNull);
+      expect(context.packageName, 'com.example.app');
+      expect(context.origin, appOrigin);
+    });
+
+    test('an app is refused without a verified domain', () {
+      for (final rp in ['example.org', null]) {
+        expect(() => PasskeyContext.fromRequest(fromApp(['example.com']), rp, list),
+            throwsA(isA<PasskeyException>().having((e) => e.name, 'name', 'SecurityError')));
+      }
+    });
+
+    test('a browser origin of an app is refused as a web page', () {
+      expect(
+          () => PasskeyContext.fromRequest({'origin': appOrigin}, 'example.com', list),
+          throwsA(isA<PasskeyException>()));
+    });
+  });
+
   group('provider', () {
     late SoftKey key;
     PasskeyProvider provider(ScriptedUi ui) => PasskeyProvider(CtapClient(key.transport), ui);
@@ -212,6 +276,28 @@ void main() {
       final request = assertion({'allowCredentials': [descriptor(made['id'])]});
       final result = await provider(ScriptedUi()).get(request, privileged);
       await verifySignIn(made, request, result, hash: hash);
+    });
+
+    test('an app signs its package and may ask for a platform passkey', () async {
+      key = await SoftKey.start({});
+      const app = PasskeyContext(
+          rpId: 'example.com',
+          origin: 'android:apk-key-hash:47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU',
+          packageName: 'com.example.app',
+          appName: 'Example');
+      final platform = creation({
+        'authenticatorSelection': {'authenticatorAttachment': 'platform', 'residentKey': 'required'}
+      });
+      await expectLater(provider(ScriptedUi()).create(platform, context),
+          throwsA(isA<PasskeyException>().having((e) => e.name, 'name', 'NotSupportedError')));
+      final made = await provider(ScriptedUi()).create(platform, app);
+      final request = assertion({'allowCredentials': [descriptor(made['id'])]});
+      final result = await provider(ScriptedUi()).get(request, app);
+      await verifySignIn(made, request, result);
+      final clientData = jsonDecode(utf8.decode(base64Url.decode(base64Url
+          .normalize((result['response'] as Map)['clientDataJSON'] as String)))) as Map;
+      expect(clientData['origin'], app.origin);
+      expect(clientData['androidPackageName'], 'com.example.app');
     });
 
     test('PIN is asked again after a mistake and can be refused', () async {
@@ -491,6 +577,27 @@ void main() {
     testWidgets('a refusal from Android is shown', (tester) async {
       await open(tester, {'errorName': 'SecurityError', 'error': 'Only trusted browsers.'});
       expect(find.text('Only trusted browsers.'), findsOneWidget);
+    });
+
+    Map<String, Object?> appRequest(String rpId) => {
+          'kind': 'get',
+          'origin': 'android:apk-key-hash:47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU',
+          'packageName': 'com.example.app',
+          'appName': 'Example',
+          'domains': ['example.com'],
+          'json': jsonEncode({'challenge': 'AAAA', 'rpId': rpId}),
+        };
+
+    testWidgets('a verified app is named with its package', (tester) async {
+      await open(tester, appRequest('example.com'));
+      expect(find.text('example.com'), findsOneWidget);
+      expect(find.text('app Example (com.example.app)'), findsOneWidget);
+    });
+
+    testWidgets('an unverified app domain is explained', (tester) async {
+      await open(tester, appRequest('example.org'));
+      expect(find.text('Android has not verified that Example belongs to example.org.'),
+          findsOneWidget);
     });
 
     testWidgets('a valid request shows the site and can be cancelled', (tester) async {

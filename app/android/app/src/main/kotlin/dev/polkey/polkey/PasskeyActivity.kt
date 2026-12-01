@@ -117,13 +117,19 @@ class PasskeyActivity : FlutterActivity() {
             json = option.requestJson
             hash = option.clientDataHash
         }
-        val origin = PrivilegedBrowsers.origin(this, caller)
-            ?: return refusal("SecurityError", "Polkey creates passkeys only for trusted web browsers.")
-        return mapOf(
-            "kind" to if (creating) KIND_CREATE else KIND_GET,
-            "json" to json,
+        val request = mapOf("kind" to if (creating) KIND_CREATE else KIND_GET, "json" to json)
+        if (caller.isOriginPopulated()) {
+            val origin = PrivilegedBrowsers.origin(this, caller)
+                ?: return refusal("SecurityError", "Polkey does not trust this web browser.")
+            return request + mapOf("origin" to origin, "clientDataHash" to hash)
+        }
+        val origin = AppCaller.origin(caller.signingInfo)
+            ?: return refusal("SecurityError", "Polkey cannot identify this app.")
+        return request + mapOf(
             "origin" to origin,
-            "clientDataHash" to hash,
+            "packageName" to caller.packageName,
+            "appName" to AppCaller.label(this, caller.packageName),
+            "domains" to AppCaller.verifiedDomains(this, caller.packageName),
         )
     }
 

@@ -16,6 +16,7 @@ import androidx.credentials.provider.BeginCreatePublicKeyCredentialRequest
 import androidx.credentials.provider.BeginGetCredentialRequest
 import androidx.credentials.provider.BeginGetCredentialResponse
 import androidx.credentials.provider.BeginGetPublicKeyCredentialOption
+import androidx.credentials.provider.CallingAppInfo
 import androidx.credentials.provider.CreateEntry
 import androidx.credentials.provider.CredentialProviderService
 import androidx.credentials.provider.ProviderClearCredentialStateRequest
@@ -37,15 +38,20 @@ class PolkeyCredentialService : CredentialProviderService() {
         )
     }
 
+    private fun served(caller: CallingAppInfo?): Boolean = when {
+        caller == null -> true
+        caller.isOriginPopulated() -> PrivilegedBrowsers.origin(this, caller) != null
+        else -> AppCaller.verifiedDomains(this, caller.packageName).isNotEmpty()
+    }
+
     override fun onBeginCreateCredentialRequest(
         request: BeginCreateCredentialRequest,
         cancellationSignal: CancellationSignal,
         callback: OutcomeReceiver<BeginCreateCredentialResponse, CreateCredentialException>,
     ) {
         try {
-            val caller = request.callingAppInfo
             val supported = request is BeginCreatePublicKeyCredentialRequest &&
-                (caller == null || PrivilegedBrowsers.origin(this, caller) != null)
+                served(request.callingAppInfo)
             val response = BeginCreateCredentialResponse.Builder()
             if (supported) {
                 response.addCreateEntry(
@@ -66,9 +72,8 @@ class PolkeyCredentialService : CredentialProviderService() {
         callback: OutcomeReceiver<BeginGetCredentialResponse, GetCredentialException>,
     ) {
         try {
-            val caller = request.callingAppInfo
             val response = BeginGetCredentialResponse.Builder()
-            if (caller == null || PrivilegedBrowsers.origin(this, caller) != null) {
+            if (served(request.callingAppInfo)) {
                 val option = request.beginGetCredentialOptions
                     .filterIsInstance<BeginGetPublicKeyCredentialOption>()
                     .firstOrNull()

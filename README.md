@@ -189,10 +189,10 @@ The tests of the passkey provider use a software key in `tests/extension/` and n
 
 1. Connect to the key in the app, compare the pairing code and sign in with the PIN.
 2. Open **Settings** in the app, choose **Passkey provider settings** and enable **Polkey** on the system screen. If the browser does not offer it, check which password and autofill service the browser uses.
-3. On a website start registration or sign-in and pick **Polkey security key** in the system dialog.
+3. On a website or in an app start registration or sign-in and pick **Polkey security key** in the system dialog.
 4. The app connects to the last used key by itself, asks for the PIN or a fingerprint and for a touch on the key, and lets you choose the account.
 
-Only browsers on Google's list of trusted browsers are served; a copy of the list is built into the app. Other apps are not supported, because verifying that an app belongs to a website needs the Internet, and the app has no Internet permission. A key that has not been paired in the app is refused on the passkey screen.
+Browsers have to be on Google's list of trusted browsers; a copy of the list is built into the app. A native app is served only when Android has verified the passkey's domain for it (its app links), because the app has no Internet permission and cannot download the domain's `assetlinks.json`; apps that list the domain only in that file are refused. A small test app is in `tests/android_app`. A key that has not been paired in the app is refused on the passkey screen.
 
 ---
 
@@ -423,7 +423,7 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 * [x] **Bluetooth LE:** FIDO2/U2F transport and the password manager channel.
 * [x] **Android App:** Vault, passkeys, TOTP, settings, backups and autofill over USB and Bluetooth.
 * [x] **Passkeys over Bluetooth on the computer:** CTAP2 through the encrypted tunnel, with a provider in the browser extension and a desktop app (Windows passkey plugin, Linux virtual security key).
-* [x] **Passkeys over Bluetooth on Android:** The app is an Android credential provider for trusted browsers.
+* [x] **Passkeys over Bluetooth on Android:** The app is an Android credential provider for trusted browsers and for native apps whose domain Android has verified.
 
 ## Pending Roadmap & Future Tasks
 
@@ -432,7 +432,7 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 * [x] **Rethinking communication with ESP32:** Adding better communication protocols (instead of simple text).
 * [x] **Custom PCB:** Design a custom Printed Circuit Board (PCB).
 * [ ] **Browser Extension Security:** Audit the browser extension pipeline against malicious script injections and clickjacking vectors.
-* [ ] **Passkeys in native Android apps:** The provider serves browsers only; native apps need a check of their association with a website.
+* [ ] **Passkeys in apps without a verified domain:** Serving them needs the domain's `assetlinks.json`, without giving the Polkey app network access.
 
 ---
 
