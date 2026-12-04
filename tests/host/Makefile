@@ -36,6 +36,18 @@ test_ble: test_ble.cpp ../../src/CtapBle.cpp ../../src/TransportArbiter.cpp ../.
 ble: test_ble
 	$(ASAN_ENV) ./test_ble
 
+test_nfc: test_nfc.cpp ../../src/CtapNfc.cpp ../../src/TransportArbiter.cpp ../../src/CborEngine.cpp ../../include/CtapNfc.h ../../include/TransportArbiter.h
+	$(CXX) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
+
+nfc: test_nfc
+	$(ASAN_ENV) ./test_nfc
+
+test_pbkdf2: test_pbkdf2.cpp ../../src/Pbkdf2.cpp ../../include/Pbkdf2.h
+	$(CXX) $(CXXFLAGS) $(filter %.cpp,$^) -o $@ -lcrypto
+
+pbkdf2: test_pbkdf2
+	$(ASAN_ENV) ./test_pbkdf2
+
 LINK_SRC = ../../src/LineAssembler.cpp ../../src/ManagementPolicy.cpp
 
 test_link: test_link.cpp $(LINK_SRC) ../../include/LineAssembler.h ../../include/ManagementPolicy.h
@@ -47,7 +59,7 @@ link: test_link
 logic: test_security_logic
 	$(ASAN_ENV) ./test_security_logic
 
-STORAGE_SRC = test_storage.cpp mocks.cpp ../../src/Globals.cpp
+STORAGE_SRC = test_storage.cpp mocks.cpp ../../src/Globals.cpp ../../src/Pbkdf2.cpp
 STORAGE_FLAGS = -DARDUINO=10800 -I$(JSON)
 
 test_storage: $(STORAGE_SRC) ../../src/StorageManager.cpp ../../include/StorageManager.h ../../src/Base32.cpp
@@ -68,7 +80,7 @@ storage-legacy: test_storage_legacy
 	./test_storage_legacy
 
 clean:
-	rm -rf fuzz_cbor fuzz_cbor_lf test_cbor_strict test_ble test_link test_mldsa test_security_logic test_storage test_storage_legacy legacy
+	rm -rf fuzz_cbor fuzz_cbor_lf test_cbor_strict test_ble test_nfc test_pbkdf2 test_link test_mldsa test_security_logic test_storage test_storage_legacy legacy
 
 CC ?= gcc
 MLDSA_LIB = ../../lib/mldsa-native

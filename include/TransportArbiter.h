@@ -4,8 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum FidoTransportId { FIDO_TRANSPORT_USB = 0, FIDO_TRANSPORT_BLE = 1, FIDO_TRANSPORT_TUNNEL = 2 };
-const int FIDO_TRANSPORT_COUNT = 3;
+enum FidoTransportId { FIDO_TRANSPORT_USB = 0, FIDO_TRANSPORT_BLE = 1, FIDO_TRANSPORT_TUNNEL = 2, FIDO_TRANSPORT_NFC = 3 };
+const int FIDO_TRANSPORT_COUNT = 4;
 enum FidoTouchClass { FIDO_TOUCH_NONE = 0, FIDO_TOUCH_SELECTION = 1, FIDO_TOUCH_OPERATION = 2 };
 
 FidoTouchClass fidoClassifyCtap2(const uint8_t *request, size_t length);

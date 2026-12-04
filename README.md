@@ -63,6 +63,13 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 * **Operating system support:** The password manager works over Bluetooth in the extension and the Android app. **Android 14 and Windows 11 do not offer Bluetooth security keys in their sign-in dialogs.** A passkey provider replaces them (below): the extension or the desktop app on a computer, the Android app on a phone with Android 14 or later. Without a provider, use USB for FIDO logins on Android.
 
 
+### NFC
+
+* **FIDO2/CTAP2 over NFC:** A PN532 module (SPI) makes the key readable by Windows 11 (PC/SC reader) and Android, whose sign-in dialogs offer USB and NFC keys. Own driver, no extra library; builds with `-nonfc` leave it out. Tested on hardware with an Android phone (Chrome, webauthn.io): registration and sign-in with a PIN. Windows with an NFC reader has not been tested yet.
+* **Limits of the chip:** The PN532 accepts frames of about 250 bytes only, so over NFC `getInfo` is shortened, registration uses attestation format `none`, and only `makeCredential`, `getAssertion`, `getInfo`, `clientPIN`, `getNextAssertion` and `selection` are served. Holding the phone to the reader counts as the touch (user presence) and the PIN is the verification; the fingerprint is not used over NFC.
+* **Use:** Keep the phone on the reader for the whole operation, including typing the PIN. The "no app can open this NFC tag" message of Android is harmless.
+
+
 ### Passkeys over Bluetooth
 
 Browsers and operating systems do not let programs use the key's FIDO Bluetooth service, so the providers carry CTAP2 inside the same authenticated tunnel as the password manager (`CTAP` and `CTAP_CANCEL` commands; makeCredential, getAssertion, getInfo, clientPIN token operations, getNextAssertion and selection only; no vault login needed). The private keys never leave the device, and registration and sign-in still need a touch.
@@ -254,11 +261,35 @@ This project is built for the ESP32-S3 microcontroller. It requires an SSD1306 S
 * Other side -> GND
 
 
+**NFC reader (optional, PN532 module, SPI; module switches SEL0 = OFF, SEL1 = ON):**
+
+* SCK -> PIN 14
+
+
+* MISO -> PIN 46
+
+
+* MOSI -> PIN 7
+
+
+* SS -> PIN 6
+
+
+* IRQ -> PIN 5
+
+
+* VCC -> 3V3, GND -> GND
+
+
+* RSTO -> Not Connected (it is an output of the module)
+
+
+
 ---
 
 ## Firmware Variants (choose at flash time)
 
-Each variant is a PlatformIO environment named `<fido|pm>-<fp|btn>-<oled|nooled>` (with Bluetooth) or the same name with `-noble` (without Bluetooth, smaller image and more free RAM):
+Each variant is a PlatformIO environment named `<fido|pm>-<fp|btn>-<oled|nooled>` (with Bluetooth) or the same name with `-noble` (without Bluetooth, smaller image and more free RAM). Add `-nonfc` at the end to build without NFC (for example `pm-fp-oled-nonfc`, `pm-fp-oled-noble-nonfc`):
 
 | Choice | Option A | Option B |
 |---|---|---|
@@ -266,6 +297,7 @@ Each variant is a PlatformIO environment named `<fido|pm>-<fp|btn>-<oled|nooled>
 | User auth | `fp` = fingerprint sensor (UP + UV) | `btn` = push button on **GPIO8** to GND (UP only) |
 | Display | `oled` = SSD1306 fitted | `nooled` = headless |
 | Bluetooth | (no suffix) = BLE available, off by default | `-noble` = Bluetooth not compiled in |
+| NFC | (no suffix) = PN532 driver compiled in, used when the module answers | `-nonfc` = NFC not compiled in |
 
 ```
 pio run -e fido-btn-nooled -t upload     # example: FIDO-only, button, no OLED
@@ -421,6 +453,7 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 
 ### Bluetooth & Mobile
 * [x] **Bluetooth LE:** FIDO2/U2F transport and the password manager channel.
+* [x] **NFC:** PN532 driver and CTAP2 over NFC for Android (tested) and Windows (not tested yet); `-nonfc` builds leave it out.
 * [x] **Android App:** Vault, passkeys, TOTP, settings, backups and autofill over USB and Bluetooth.
 * [x] **Passkeys over Bluetooth on the computer:** CTAP2 through the encrypted tunnel, with a provider in the browser extension and a desktop app (Windows passkey plugin, Linux virtual security key).
 * [x] **Passkeys over Bluetooth on Android:** The app is an Android credential provider for trusted browsers and for native apps whose domain Android has verified.

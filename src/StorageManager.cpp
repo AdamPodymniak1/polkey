@@ -8,6 +8,7 @@
 #include "Globals.h"
 #include <vector>
 #include "mbedtls/pkcs5.h"
+#include "Pbkdf2.h"
 #include "mbedtls/aes.h"
 #include <nvs_flash.h>
 #include <nvs.h>
@@ -395,6 +396,11 @@ static const uint8_t VAULT_FORMAT_PLAIN = 1;
 static const uint8_t VAULT_FORMAT_BOUND = 2;
 
 static const int KDF_ITERATIONS = 10000;
+
+static void deriveKdf(const uint8_t *password, size_t passwordLength, const uint8_t *salt, size_t saltLength, uint8_t *out) {
+    if (pbkdf2Sha256(password, passwordLength, salt, saltLength, KDF_ITERATIONS, out)) return;
+    mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256, password, passwordLength, salt, saltLength, KDF_ITERATIONS, 32, out);
+}
 static const char *VAULT_LEGACY_SALT = "VAULT_STORAGE_SALT";
 
 static bool nvsLoadBlob(const char *key, uint8_t *out, size_t expected) {
@@ -485,22 +491,13 @@ static void clearVaultSalt() {
 }
 
 static void deriveKeyWithSalt(const String &pin, const uint8_t *salt, size_t saltLen, byte *out) {
-    mbedtls_pkcs5_pbkdf2_hmac_ext(
-        MBEDTLS_MD_SHA256,
-        (const unsigned char *)pin.c_str(),
-        pin.length(),
-        salt,
-        saltLen,
-        KDF_ITERATIONS,
-        32,
-        out
-    );
+    deriveKdf((const uint8_t *)pin.c_str(), pin.length(), salt, saltLen, out);
 }
 
 static void pinPrehash(const String &pin, uint8_t out16[16]);
 
 static void deriveVaultKey(const uint8_t pre16[16], const uint8_t salt[16], byte *out) {
-    mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256, pre16, 16, salt, 16, KDF_ITERATIONS, 32, out);
+    deriveKdf(pre16, 16, salt, 16, out);
 }
 
 void deriveStorageKey(const String &pin) {
@@ -858,7 +855,7 @@ static String makePinRecord(const uint8_t pre16[16]) {
     uint8_t salt[16];
     esp_fill_random(salt, 16);
     uint8_t h[32];
-    mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256, pre16, 16, salt, 16, KDF_ITERATIONS, 32, h);
+    deriveKdf(pre16, 16, salt, 16, h);
     String rec = "P2$" + toHex(salt, 16) + "$" + toHex(h, 32);
     secureZero(h, 32);
     return rec;
@@ -871,7 +868,7 @@ static PinMatch matchPinRecord(const String &stored, const uint8_t pre16[16], co
         uint8_t salt[16], expected[32], h[32];
         if (!hexDecodeStrict(stored.substring(3, 35), salt, 16)) return PIN_NO;
         if (!hexDecodeStrict(stored.substring(36), expected, 32)) return PIN_NO;
-        mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256, pre16, 16, salt, 16, KDF_ITERATIONS, 32, h);
+        deriveKdf(pre16, 16, salt, 16, h);
         bool ok = constantTimeEqual(h, expected, 32);
         secureZero(h, 32);
         return ok ? PIN_OK : PIN_NO;

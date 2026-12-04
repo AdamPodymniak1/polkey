@@ -19,6 +19,29 @@
 #define FEATURE_BLE 1
 #endif
 
+#ifndef FEATURE_NFC
+#define FEATURE_NFC 1
+#endif
+
+#ifndef NFC_SCK_PIN
+#define NFC_SCK_PIN 14
+#endif
+#ifndef NFC_MISO_PIN
+#define NFC_MISO_PIN 46
+#endif
+#ifndef NFC_MOSI_PIN
+#define NFC_MOSI_PIN 7
+#endif
+#ifndef NFC_SS_PIN
+#define NFC_SS_PIN 6
+#endif
+#ifndef NFC_IRQ_PIN
+#define NFC_IRQ_PIN 5
+#endif
+#ifndef NFC_RST_PIN
+#define NFC_RST_PIN -1
+#endif
+
 #ifndef FEATURE_PASSWORD_MANAGER
 #define FEATURE_PASSWORD_MANAGER 1
 #endif

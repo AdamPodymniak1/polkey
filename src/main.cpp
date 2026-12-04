@@ -15,6 +15,7 @@
 #include "bootloader_random.h"
 #include "TouchControl.h"
 #include "BleFido.h"
+#include "NfcFido.h"
 #include "CryptoWorker.h"
 #include "esp_heap_caps.h"
 #include "PinThrottle.h"
@@ -35,6 +36,7 @@ void fidoTask(void *pvParameters) {
     while (1) {
         FidoHID.poll();
         FidoHID.pollBle();
+        FidoHID.pollNfc();
         FidoHID.pollTunnel();
         vTaskDelay(10 / portTICK_PERIOD_MS);
     }
@@ -933,6 +935,7 @@ void setup() {
     if (provisioned && !isStorageTampered()) {
         bleStart();
         if (bleTakeBootPairingRequest()) bleStartPairing();
+        nfcStart();
     }
 }
 

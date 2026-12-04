@@ -11,6 +11,7 @@
 #include "TouchControl.h"
 #include "FidoTransport.h"
 #include "BleFido.h"
+#include "NfcFido.h"
 #include "CtapBle.h"
 #include "CryptoWorker.h"
 #include "CtapTunnelPort.h"
@@ -56,10 +57,12 @@ static bool consumeUvPresence(uint32_t channel, PinTokenKind kind) {
 static FidoTransportId currentTransport = FIDO_TRANSPORT_USB;
 static bool interruptedByConflict = false;
 static uint32_t bleRequestGeneration = 0;
+static uint32_t nfcRequestGeneration = 0;
 
 static String operationLabel(const char *operation) {
     bool wireless = currentTransport == FIDO_TRANSPORT_BLE ||
                     (currentTransport == FIDO_TRANSPORT_TUNNEL && linkOwner() == LINK_BLE);
+    if (currentTransport == FIDO_TRANSPORT_NFC) return String("NFC ") + operation;
     return wireless ? String("BLE ") + operation : String(operation);
 }
 
@@ -461,6 +464,14 @@ void FIDO2HIDDevice::sendCtapResponse(uint32_t channel, uint8_t cmd, const uint8
         }
         return;
     }
+    if (channel == FIDO_NFC_CHANNEL) {
+        if (cmd == CTAPHID_KEEPALIVE) {
+            nfcSetKeepaliveStatus(len > 0 ? data[0] : FIDO_BLE_STATUS_PROCESSING);
+        } else if (cmd == CTAPHID_CBOR || cmd == CTAPHID_MSG || cmd == CTAPHID_ERROR) {
+            nfcSendResponse(nfcRequestGeneration, data, len);
+        }
+        return;
+    }
     if (channel == FIDO_BLE_CHANNEL) {
         if (cmd == CTAPHID_KEEPALIVE) {
             bleSetKeepaliveStatus(len > 0 ? data[0] : FIDO_BLE_STATUS_PROCESSING);
@@ -592,7 +603,7 @@ void FIDO2HIDDevice::processU2fCommand(uint32_t channel, uint8_t* data, uint16_t
             return;
         }
 
-        FidoTouchGuard touchGuard;
+        FidoTouchGuard touchGuard(channel != FIDO_NFC_CHANNEL);
         if (touchGuard.isRefused()) {
             uint8_t err[] = {0x69, 0x85};
             sendCtapResponse(channel, CTAPHID_MSG, err, 2);
@@ -600,7 +611,7 @@ void FIDO2HIDDevice::processU2fCommand(uint32_t channel, uint8_t* data, uint16_t
         }
         showDisplayMessage(2, operationLabel("U2F REGISTER"), toHex(payload + 32, 6), 0);
         setFingerprintLed(true);
-        bool uvOk = fidoVerifyFingerprint();
+        bool uvOk = channel == FIDO_NFC_CHANNEL || fidoVerifyFingerprint();
         setFingerprintLed(false);
         fidoLogf("REG", "fidoVerifyFingerprint() -> %s", uvOk ? "OK" : "FAIL");
         if (!uvOk) {
@@ -749,14 +760,14 @@ void FIDO2HIDDevice::processU2fCommand(uint32_t channel, uint8_t* data, uint16_t
             return;
         }
 
-        FidoTouchGuard touchGuard;
+        FidoTouchGuard touchGuard(channel != FIDO_NFC_CHANNEL);
         if (touchGuard.isRefused()) {
             uint8_t err[] = {0x69, 0x85};
             sendCtapResponse(channel, CTAPHID_MSG, err, 2);
             return;
         }
         showDisplayMessage(2, operationLabel("U2F SIGN IN"), toHex(payload + 32, 6), 0);
-        if (!fidoVerifyFingerprint()) {
+        if (channel != FIDO_NFC_CHANNEL && !fidoVerifyFingerprint()) {
             uint8_t err[] = {0x69, 0x85};
             sendCtapResponse(channel, CTAPHID_MSG, err, 2);
             return;
@@ -867,7 +878,7 @@ void FIDO2HIDDevice::processCtapCommand(uint32_t channel, uint8_t cmd, uint8_t* 
         uint32_t newCid;
         if (channel == 0xFFFFFFFF) {
             newCid = esp_random();
-            while (newCid == 0 || newCid == 0xFFFFFFFF || newCid == FIDO_BLE_CHANNEL || newCid == FIDO_TUNNEL_CHANNEL) newCid = esp_random();
+            while (newCid == 0 || newCid == 0xFFFFFFFF || newCid == FIDO_BLE_CHANNEL || newCid == FIDO_TUNNEL_CHANNEL || newCid == FIDO_NFC_CHANNEL) newCid = esp_random();
         } else {
             newCid = channel;
             if (ctapExpectedLen > 0 && ctapCurrentChannel == channel) {
@@ -1065,6 +1076,7 @@ static void clearNextAssertion() {
 }
 
 static uint8_t waitForUserTouch(FIDO2HIDDevice &device, uint32_t channel) {
+    if (channel == FIDO_NFC_CHANNEL) return 0x00;
     FidoTouchGuard touchGuard;
     if (touchGuard.isRefused()) return CTAP2_ERR_TOUCH_CONFLICT;
     showDisplayMessage(2, operationLabel("SELECT KEY"), UI_PROMPT_TOUCH, 0);
@@ -1120,6 +1132,12 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
     if (len == 0) return;
     uint8_t ctap2Cmd = data[0];
     fidoLogf("RX", "ctap2 cmd=0x%02X len=%u", ctap2Cmd, (unsigned)len);
+    if (channel == FIDO_NFC_CHANNEL && ctap2Cmd != 0x01 && ctap2Cmd != 0x02 && ctap2Cmd != 0x04 && ctap2Cmd != 0x06 &&
+        ctap2Cmd != 0x08 && ctap2Cmd != 0x0B) {
+        uint8_t err = CTAP2_ERR_NOT_ALLOWED;
+        sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
+        return;
+    }
     if (ctap2Cmd != 0x0A && ctap2Cmd != 0x41) {
         enumRpActive = false;
         enumCredActive = false;
@@ -1148,6 +1166,48 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         CborEncoder encoder(&responseBuffer[1], 8191);
 
         bool forcePinChange = getForcePinChange();
+        if (channel == FIDO_NFC_CHANNEL) {
+            encoder.writeMapHeader(forcePinChange ? 9 : 8);
+            encoder.writeUnsignedInt(1);
+            encoder.writeArrayHeader(2);
+            encoder.writeTextString("FIDO_2_0");
+            encoder.writeTextString("FIDO_2_1");
+            encoder.writeUnsignedInt(2);
+            encoder.writeArrayHeader(3);
+            encoder.writeTextString("hmac-secret");
+            encoder.writeTextString("credProtect");
+            encoder.writeTextString("credBlob");
+            encoder.writeUnsignedInt(3);
+            encoder.writeByteString(POLKEY_AAGUID, 16);
+            encoder.writeUnsignedInt(4);
+            encoder.writeMapHeader(5);
+            encoder.writeTextString("rk"); encoder.writeBoolean(true);
+            encoder.writeTextString("up"); encoder.writeBoolean(true);
+            encoder.writeTextString("uv"); encoder.writeBoolean(false);
+            encoder.writeTextString("clientPin"); encoder.writeBoolean(isFidoPinSet());
+            encoder.writeTextString("pinUvAuthToken"); encoder.writeBoolean(true);
+            encoder.writeUnsignedInt(6);
+            encoder.writeArrayHeader(1);
+            encoder.writeUnsignedInt(1);
+            encoder.writeUnsignedInt(8); encoder.writeUnsignedInt(MAX_CREDENTIAL_ID_LEN);
+            encoder.writeUnsignedInt(9);
+            encoder.writeArrayHeader(1);
+            encoder.writeTextString("nfc");
+            encoder.writeUnsignedInt(10);
+            encoder.writeArrayHeader(1);
+            encoder.writeMapHeader(2);
+            encoder.writeTextString("alg"); encoder.writeNegativeInt(-7);
+            encoder.writeTextString("type"); encoder.writeTextString("public-key");
+            if (forcePinChange) {
+                encoder.writeUnsignedInt(0x0C);
+                encoder.writeBoolean(true);
+            }
+            encoder.writeUnsignedInt(0x0F);
+            encoder.writeUnsignedInt(MAX_CRED_BLOB_LEN);
+            sendCtapResponse(channel, CTAPHID_CBOR, responseBuffer, 1 + encoder.getOffset());
+            free(responseBuffer);
+            return;
+        }
         encoder.writeMapHeader(forcePinChange ? 13 : 12);
 
         encoder.writeUnsignedInt(1);
@@ -1208,12 +1268,9 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         encoder.writeUnsignedInt(8); encoder.writeUnsignedInt(MAX_CREDENTIAL_ID_LEN);
 
         encoder.writeUnsignedInt(9);
-        if (bleRunning()) {
-            encoder.writeArrayHeader(2);
-            encoder.writeTextString("ble");
-        } else {
-            encoder.writeArrayHeader(1);
-        }
+        encoder.writeArrayHeader(1 + (bleRunning() ? 1 : 0) + (nfcRunning() ? 1 : 0));
+        if (bleRunning()) encoder.writeTextString("ble");
+        if (nfcRunning()) encoder.writeTextString("nfc");
         encoder.writeTextString("usb");
 
         encoder.writeUnsignedInt(10);
@@ -1585,7 +1642,13 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
 
         fidoLogf("MC", "request accepted pinVerified=%d, waiting for user presence", pinVerified ? 1 : 0);
 
-        bool biometricVerified = pinVerified && consumeUvPresence(channel, mcTokenKind);
+        if (channel == FIDO_NFC_CHANNEL && mcOptionUV) {
+            uint8_t err = CTAP2_ERR_UNSUPPORTED_OPTION;
+            sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
+            free(responseBuffer);
+            return;
+        }
+        bool biometricVerified = channel == FIDO_NFC_CHANNEL || (pinVerified && consumeUvPresence(channel, mcTokenKind));
         bool biometricCanceled = false;
         FidoTouchGuard touchGuard(!biometricVerified);
         if (touchGuard.isRefused()) {
@@ -1812,7 +1875,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         encoder.writeMapHeader(makeCredMapItems);
 
         encoder.writeUnsignedInt(1);
-        encoder.writeTextString("packed");
+        encoder.writeTextString(channel == FIDO_NFC_CHANNEL ? "none" : "packed");
 
         encoder.writeUnsignedInt(2);
         uint8_t authData[280] = {0};
@@ -1970,15 +2033,19 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         }
 
         encoder.writeUnsignedInt(3);
-        encoder.writeMapHeader(useBasicAttestation ? 3 : 2);
-        encoder.writeTextString("alg");
-        encoder.writeNegativeInt(attSigAlg);
-        encoder.writeTextString("sig");
-        encoder.writeByteString(attestationSig, attestationSigLen);
-        if (useBasicAttestation) {
-            encoder.writeTextString("x5c");
-            encoder.writeArrayHeader(1);
-            encoder.writeByteString(attLeafCert, attLeafCertLen);
+        if (channel == FIDO_NFC_CHANNEL) {
+            encoder.writeMapHeader(0);
+        } else {
+            encoder.writeMapHeader(useBasicAttestation ? 3 : 2);
+            encoder.writeTextString("alg");
+            encoder.writeNegativeInt(attSigAlg);
+            encoder.writeTextString("sig");
+            encoder.writeByteString(attestationSig, attestationSigLen);
+            if (useBasicAttestation) {
+                encoder.writeTextString("x5c");
+                encoder.writeArrayHeader(1);
+                encoder.writeByteString(attLeafCert, attLeafCertLen);
+            }
         }
 
         free(attestationSig);
@@ -2365,8 +2432,17 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         }
 
         bool biometricVerified = false;
+        if (channel == FIDO_NFC_CHANNEL && optionUV) {
+            clearNextAssertion();
+            uint8_t err = CTAP2_ERR_UNSUPPORTED_OPTION;
+            sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
+            free(responseBuffer);
+            return;
+        }
         if (optionUP || optionUV) {
-            if (optionUP && pinVerified && consumeUvPresence(channel, gaTokenKind)) {
+            if (channel == FIDO_NFC_CHANNEL) {
+                biometricVerified = true;
+            } else if (optionUP && pinVerified && consumeUvPresence(channel, gaTokenKind)) {
                 biometricVerified = true;
             } else {
                 FidoTouchGuard touchGuard;
@@ -2649,6 +2725,12 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         }
 
         fidoLogf("PIN", "clientPin sub=0x%02X proto=%u keyAgreementLen=%u pinHashEncLen=%u perms=0x%llX", (unsigned)subCommand, (unsigned)pinProtocol, (unsigned)keyAgreementLen, (unsigned)pinHashEncLen, (unsigned long long)permissions);
+        if (channel == FIDO_NFC_CHANNEL && subCommand != 1 && subCommand != 2 && subCommand != 5 && subCommand != 7 && subCommand != 9) {
+            uint8_t err = CTAP2_ERR_NOT_ALLOWED;
+            sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
+            free(responseBuffer);
+            return;
+        }
         if (channel == FIDO_TUNNEL_CHANNEL && !ctapTunnelPinSubcommandAllowed(subCommand)) {
             uint8_t err = CTAP2_ERR_NOT_ALLOWED;
             sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
@@ -3110,7 +3192,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
         return;
     }
     else if (ctap2Cmd == 0x07) {
-        if (channel == FIDO_BLE_CHANNEL) {
+        if (channel == FIDO_BLE_CHANNEL || channel == FIDO_NFC_CHANNEL) {
             uint8_t err = CTAP2_ERR_TOUCH_CONFLICT;
             sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
             free(responseBuffer);
@@ -4695,7 +4777,7 @@ void FIDO2HIDDevice::_onOutput(uint8_t report_id, const uint8_t* buffer, uint16_
     fidoLogf("HID", "pkt ch=%08X b4=%02X len=%u exp=%u rcv=%u pend=%d", (unsigned)channel, buffer[4], (unsigned)len, (unsigned)ctapExpectedLen, (unsigned)ctapReceivedLen, hasPendingCommand ? 1 : 0);
 #endif
 
-    if (channel == 0 || channel == FIDO_BLE_CHANNEL || channel == FIDO_TUNNEL_CHANNEL || (channel == 0xFFFFFFFF && buffer[4] != CTAPHID_INIT)) {
+    if (channel == 0 || channel == FIDO_BLE_CHANNEL || channel == FIDO_TUNNEL_CHANNEL || channel == FIDO_NFC_CHANNEL || (channel == 0xFFFFFFFF && buffer[4] != CTAPHID_INIT)) {
         queueHidError(channel, 0x0B);
         return;
     }
@@ -4834,7 +4916,7 @@ static void finishUsbRequest(FIDO2HIDDevice &device) {
 }
 
 bool FIDO2HIDDevice::interrupted(uint32_t channel) {
-    if (channel == FIDO_BLE_CHANNEL || channel == FIDO_TUNNEL_CHANNEL) {
+    if (channel == FIDO_BLE_CHANNEL || channel == FIDO_TUNNEL_CHANNEL || channel == FIDO_NFC_CHANNEL) {
         if (hasPendingCommand && pendingCmd == CTAPHID_CANCEL) {
             hasPendingCommand = false;
         } else if (hasPendingCommand && pendingCmd == CTAPHID_INIT && pendingLen >= 8) {
@@ -4844,10 +4926,13 @@ bool FIDO2HIDDevice::interrupted(uint32_t channel) {
             hasPendingCommand = false;
             processCtapCommand(initChannel, CTAPHID_INIT, nonce, sizeof(nonce));
         }
-        if (fidoTransportConflicted(channel == FIDO_BLE_CHANNEL ? FIDO_TRANSPORT_BLE : FIDO_TRANSPORT_TUNNEL)) {
+        FidoTransportId own = channel == FIDO_BLE_CHANNEL ? FIDO_TRANSPORT_BLE
+                              : channel == FIDO_NFC_CHANNEL ? FIDO_TRANSPORT_NFC : FIDO_TRANSPORT_TUNNEL;
+        if (fidoTransportConflicted(own)) {
             interruptedByConflict = true;
             return true;
         }
+        if (channel == FIDO_NFC_CHANNEL) return nfcCancelRequested(nfcRequestGeneration);
         return channel == FIDO_BLE_CHANNEL ? bleCancelRequested(bleRequestGeneration) : ctapTunnelCancelled();
     }
     if (hasPendingCommand && pendingCmd == CTAPHID_CANCEL && pendingChannel == channel) {
@@ -4892,6 +4977,31 @@ void FIDO2HIDDevice::pollBle() {
     memset(request.data, 0, request.length);
     free(request.data);
     bleFinishRequest(request.generation);
+    currentTransport = FIDO_TRANSPORT_USB;
+    interruptedByConflict = false;
+}
+
+void FIDO2HIDDevice::pollNfc() {
+    static uint32_t seenGeneration = 0;
+    NfcRequest request;
+    if (!nfcTakeRequest(request)) return;
+    if (request.generation != seenGeneration) {
+        seenGeneration = request.generation;
+        forgetChannelState(FIDO_NFC_CHANNEL);
+    }
+    currentTransport = FIDO_TRANSPORT_NFC;
+    interruptedByConflict = false;
+    nfcRequestGeneration = request.generation;
+
+    if (request.kind == FIDO_NFC_U2F) {
+        processU2fCommand(FIDO_NFC_CHANNEL, request.data, request.length);
+    } else {
+        processCborCommand(FIDO_NFC_CHANNEL, request.data, request.length);
+    }
+
+    memset(request.data, 0, request.length);
+    free(request.data);
+    nfcFinishRequest(request.generation);
     currentTransport = FIDO_TRANSPORT_USB;
     interruptedByConflict = false;
 }
