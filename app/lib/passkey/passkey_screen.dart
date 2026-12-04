@@ -9,6 +9,7 @@ import '../session/device_session.dart';
 import '../session/link_store.dart';
 import '../session/models.dart';
 import '../transport/ble_transport.dart';
+import '../transport/nfc_transport.dart';
 import '../transport/transport.dart';
 import '../transport/usb_transport.dart';
 import '../ui/ascii_field.dart';
@@ -31,6 +32,15 @@ Future<void> connectKnownKey(DeviceSession session, bool Function() wanted) asyn
   }
   final saved = await LinkStore.load();
   if (saved == null || !wanted()) return;
+  if (saved.isNfc) {
+    final transport = await NfcTransport.open();
+    if (!wanted()) {
+      await transport.close();
+      return;
+    }
+    await session.attach(transport);
+    return;
+  }
   for (var attempt = 1;; attempt++) {
     try {
       final LineTransport transport = await SystemBridge.duringSystemDialog(
@@ -161,7 +171,7 @@ class _PasskeyScreenState extends State<PasskeyScreen> implements PasskeyUi {
     final client = CtapClient((request) => session.ctap(request, onKeepalive: (status) {
           if (status == 2) notice('Touch the key.');
         }));
-    final provider = PasskeyProvider(client, this);
+    final provider = PasskeyProvider(client, this, pinOnly: session.isNfc);
     try {
       final creation = _creation;
       final response = creation != null
@@ -169,6 +179,7 @@ class _PasskeyScreenState extends State<PasskeyScreen> implements PasskeyUi {
           : await provider.get(_assertion!, context);
       if (_closing) return;
       _closing = true;
+      unawaited(session.signalRemovable());
       await session.detach();
       await _channel.invokeMethod<void>('complete', {'json': jsonEncode(response)});
     } on PasskeyException catch (error) {
@@ -225,7 +236,9 @@ class _PasskeyScreenState extends State<PasskeyScreen> implements PasskeyUi {
     setState(() {
       _pinRequest = request;
       _retries = retries;
+      if (session.isNfc) _status = 'You can move the phone away while you type the PIN.';
     });
+    if (session.isNfc) unawaited(session.signalRemovable());
     return request.future;
   }
 
@@ -363,11 +376,19 @@ class _PasskeyScreenState extends State<PasskeyScreen> implements PasskeyUi {
               child: Column(children: [
                 LinearProgressIndicator(),
                 SizedBox(height: 16),
-                Text('Connecting to the key. This can take a while over Bluetooth.'),
+                Text('Connecting to the key. This can take a while over Bluetooth. Over NFC, '
+                    'hold the key to the back of the phone.'),
               ]))
           : ConnectView(session: session, masthead: false);
     } else {
-      body = ListView(padding: const EdgeInsets.all(24), children: _operation());
+      final hint = session.linkHint;
+      body = ListView(padding: const EdgeInsets.all(24), children: [
+        if (hint != null && _pinRequest == null)
+          Padding(
+              padding: const EdgeInsets.only(bottom: 16),
+              child: AlertStrip(hint, icon: Icons.nfc, color: PolkeyColors.bad)),
+        ..._operation(),
+      ]);
     }
     return PopScope(
       canPop: false,

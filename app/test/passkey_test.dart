@@ -375,6 +375,19 @@ void main() {
       }
     });
 
+    test('a PIN-only provider never asks for the fingerprint', () async {
+      key = await SoftKey.start({'pin': '123456', 'fingerprint': true});
+      final ui = ScriptedUi(['123456', '123456']);
+      final onlyPin = PasskeyProvider(CtapClient(key.transport), ui, pinOnly: true);
+      final made = await onlyPin.create(creation(), context);
+      expect(ui.asked.length, 1);
+      final request = assertion({'userVerification': 'required'});
+      final result = await onlyPin.get(request, context);
+      expect(ui.asked.length, 2);
+      await verifySignIn(made, request, result);
+      expect(ui.notices.where((text) => text.contains('fingerprint')), isEmpty);
+    });
+
     test('prf values repeat and differ per input', () async {
       key = await SoftKey.start({'pin': '123456'});
       final made = await provider(ScriptedUi(['123456']))

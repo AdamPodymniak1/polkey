@@ -7,6 +7,7 @@ import '../platform/system_bridge.dart';
 import '../session/device_session.dart';
 import '../session/link_store.dart';
 import '../transport/ble_transport.dart';
+import '../transport/nfc_transport.dart';
 import '../transport/transport.dart';
 import '../transport/usb_transport.dart';
 import 'ascii_field.dart';
@@ -23,6 +24,7 @@ class ConnectView extends StatefulWidget {
 
 class _ConnectViewState extends State<ConnectView> {
   List<UsbDeviceEntry> _usb = const [];
+  bool _nfc = false;
   final Map<String, BleDevice> _found = {};
   StreamSubscription<BleDevice>? _scan;
   Timer? _scanTimer;
@@ -33,6 +35,12 @@ class _ConnectViewState extends State<ConnectView> {
   void initState() {
     super.initState();
     _refreshUsb();
+    _checkNfc();
+  }
+
+  Future<void> _checkNfc() async {
+    final available = await NfcTransport.available();
+    if (mounted) setState(() => _nfc = available);
   }
 
   @override
@@ -142,6 +150,23 @@ class _ConnectViewState extends State<ConnectView> {
               ),
           ],
         ),
+        if (_nfc)
+          SectionCard(
+            title: 'NFC',
+            children: [
+              const Text('The key needs an NFC reader module (PN532). Press the button below and hold '
+                  'the key to the back of the phone. Keep it there until the operation ends, '
+                  'also while you type the PIN.'),
+              const SizedBox(height: 8),
+              FilledButton.tonal(
+                onPressed: _working
+                    ? null
+                    : () => _connect(NfcTransport.open,
+                        remember: const SavedLink(SavedLink.nfcId, 'NFC')),
+                child: const Text('Connect over NFC'),
+              ),
+            ],
+          ),
         SectionCard(
           title: 'Bluetooth',
           trailing: IconButton(

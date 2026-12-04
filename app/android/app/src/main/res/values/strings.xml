@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="passkey_account">Polkey security key</string>
-    <string name="passkey_description">Hardware key over Bluetooth or USB</string>
+    <string name="passkey_description">Hardware key over USB, Bluetooth or NFC</string>
 </resources>

@@ -37,6 +37,7 @@ class PasskeyActivity : FlutterActivity() {
     }
 
     private var usb: UsbBridge? = null
+    private var nfc: NfcBridge? = null
     private var system: SystemBridge? = null
     private var channel: MethodChannel? = null
 
@@ -52,6 +53,7 @@ class PasskeyActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         usb = UsbBridge(this, messenger)
+        nfc = NfcBridge(this, messenger)
         system = SystemBridge(this, messenger)
         channel = MethodChannel(messenger, "polkey/passkey").also { bridge ->
             bridge.setMethodCallHandler { call, result ->
@@ -82,9 +84,11 @@ class PasskeyActivity : FlutterActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         channel?.setMethodCallHandler(null)
         usb?.dispose()
+        nfc?.dispose()
         system?.dispose()
         channel = null
         usb = null
+        nfc = null
         system = null
         super.cleanUpFlutterEngine(flutterEngine)
     }

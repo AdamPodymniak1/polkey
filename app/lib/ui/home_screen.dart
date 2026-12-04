@@ -80,7 +80,7 @@ class _HomeScreenState extends State<HomeScreen> {
       appBar: AppBar(
         title: Text(session.phase == SessionPhase.disconnected
             ? 'Polkey'
-            : 'Polkey · ${session.isBluetooth ? 'Bluetooth' : 'USB'}'),
+            : 'Polkey · ${session.isNfc ? 'NFC' : session.isBluetooth ? 'Bluetooth' : 'USB'}'),
         actions: [
           if (session.phase != SessionPhase.disconnected &&
               session.phase != SessionPhase.connecting) ...[
@@ -102,6 +102,8 @@ class _HomeScreenState extends State<HomeScreen> {
         child: Column(
           children: [
             if (session.touchPrompt != null) AlertStrip(session.touchPrompt!),
+            if (session.linkHint != null)
+              AlertStrip(session.linkHint!, icon: Icons.nfc, color: PolkeyColors.bad),
             Expanded(
               child: Reveal(
                 key: ValueKey((session.phase, ready ? selected : 0)),

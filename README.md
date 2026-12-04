@@ -68,6 +68,7 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 * **FIDO2/CTAP2 over NFC:** A PN532 module (SPI) makes the key readable by Windows 11 (PC/SC reader) and Android, whose sign-in dialogs offer USB and NFC keys. Own driver, no extra library; builds with `-nonfc` leave it out. Tested on hardware with an Android phone (Chrome, webauthn.io): registration and sign-in with a PIN. Windows with an NFC reader has not been tested yet.
 * **Limits of the chip:** The PN532 accepts frames of about 250 bytes only, so over NFC only ES256 and Ed25519 credentials work (RS256 and ML-DSA are refused on registration and skipped on sign-in; they still work over USB and Bluetooth), `getInfo` is shortened, registration uses attestation format `none`, and only `makeCredential`, `getAssertion`, `getInfo`, `clientPIN`, `getNextAssertion` and `selection` are served. Holding the phone to the reader counts as the touch (user presence) and the PIN is the verification; the fingerprint is not used over NFC.
 * **Use:** Keep the phone on the reader for the whole operation, including typing the PIN. The "no app can open this NFC tag" message of Android is harmless.
+* **Full FIDO over NFC with the Android app:** In the app press **Connect over NFC** and hold the key to the back of the phone. The app then reads the key itself and carries the same encrypted tunnel as over USB and Bluetooth through a second NFC applet, so all algorithms (RS256, ML-DSA), `packed` attestation and large responses work. Holding the phone counts as the touch, the PIN is the verification (no fingerprint), and the phone vibrates when you may move it away (while you type the PIN and at the end). The password manager works too, but `FACTORY_RESET`, `CREATE_PIN` and `set_pin` stay USB-only, and after three wrong PINs a touch on the key is required.
 
 
 ### Passkeys over Bluetooth
@@ -192,12 +193,12 @@ flutter build apk --release
 
 The tests of the passkey provider use a software key in `tests/extension/` and need Node.js. The package is signed with the debug key of the build machine.
 
-**Passkeys on the phone (Android 14 or later).** The sign-in dialog of Android offers security keys over USB or NFC only, so the app registers as a passkey provider and carries CTAP2 through the encrypted tunnel, over Bluetooth or USB.
+**Passkeys on the phone (Android 14 or later).** The sign-in dialog of Android offers security keys over USB or NFC only, so the app registers as a passkey provider and carries CTAP2 through the encrypted tunnel, over Bluetooth, USB or NFC.
 
 1. Connect to the key in the app, compare the pairing code and sign in with the PIN.
 2. Open **Settings** in the app, choose **Passkey provider settings** and enable **Polkey** on the system screen. If the browser does not offer it, check which password and autofill service the browser uses.
 3. On a website or in an app start registration or sign-in and pick **Polkey security key** in the system dialog.
-4. The app connects to the last used key by itself, asks for the PIN or a fingerprint and for a touch on the key, and lets you choose the account.
+4. The app connects to the last used key by itself, asks for the PIN or a fingerprint and for a touch on the key, and lets you choose the account. Over NFC (pick **Connect over NFC** in the app once) you hold the key to the phone instead: only the PIN is asked and no touch is needed.
 
 Browsers have to be on Google's list of trusted browsers; a copy of the list is built into the app. A native app is served only when Android has verified the passkey's domain for it (its app links), because the app has no Internet permission and cannot download the domain's `assetlinks.json`; apps that list the domain only in that file are refused. A small test app is in `tests/android_app`. A key that has not been paired in the app is refused on the passkey screen.
 
@@ -454,6 +455,7 @@ For units that will actually ship, generate a real batch key/cert offline (ideal
 ### Bluetooth & Mobile
 * [x] **Bluetooth LE:** FIDO2/U2F transport and the password manager channel.
 * [x] **NFC:** PN532 driver and CTAP2 over NFC for Android (tested) and Windows (not tested yet); `-nonfc` builds leave it out.
+* [x] **Full passkeys over NFC on Android:** the app reads the key as an NFC reader and carries the encrypted tunnel (all algorithms, PIN only, vibration cues).
 * [x] **Android App:** Vault, passkeys, TOTP, settings, backups and autofill over USB and Bluetooth.
 * [x] **Passkeys over Bluetooth on the computer:** CTAP2 through the encrypted tunnel, with a provider in the browser extension and a desktop app (Windows passkey plugin, Linux virtual security key).
 * [x] **Passkeys over Bluetooth on Android:** The app is an Android credential provider for trusted browsers and for native apps whose domain Android has verified.

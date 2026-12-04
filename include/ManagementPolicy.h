@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-enum LinkId { LINK_NONE, LINK_USB, LINK_BLE };
+enum LinkId { LINK_NONE, LINK_USB, LINK_BLE, LINK_NFC };
 
 const uint32_t LINK_TAKEOVER_IDLE_MS = 30000;
 

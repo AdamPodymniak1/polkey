@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 
 import '../protocol/tunnel.dart';
+import '../transport/nfc_transport.dart';
 import '../transport/transport.dart';
 import 'models.dart';
 import 'pin_store.dart';
@@ -83,6 +84,20 @@ class DeviceSession extends ChangeNotifier {
   Stream<DeviceMessage> get messages => _messages.stream;
   Stream<String> get notices => _notices.stream;
   bool get isBluetooth => _transport?.isBluetooth ?? false;
+  bool get isNfc => _transport?.isNfc ?? false;
+  bool get isWireless => isBluetooth || isNfc;
+  Future<void> signalRemovable() async {
+    final transport = _transport;
+    if (transport is NfcTransport) await NfcTransport.vibrate();
+  }
+
+  String? get linkHint {
+    final transport = _transport;
+    if (transport is NfcTransport && !transport.present.value) {
+      return 'Hold the key to the back of the phone.';
+    }
+    return null;
+  }
   String get deviceLabel => _transport?.label ?? '';
   bool get busy => _busy;
   bool get connected => _tunnel != null;
@@ -91,6 +106,7 @@ class DeviceSession extends ChangeNotifier {
     await detach();
     final generation = ++_generation;
     _transport = transport;
+    if (transport is NfcTransport) transport.present.addListener(notifyListeners);
     failure = null;
     phase = SessionPhase.connecting;
     notifyListeners();
@@ -128,6 +144,7 @@ class DeviceSession extends ChangeNotifier {
     if (transport == null) return;
     _generation++;
     _transport = null;
+    if (transport is NfcTransport) transport.present.removeListener(notifyListeners);
     _finishCtap(error: 'The connection to the key was closed.');
     _handshakeTimer?.cancel();
     _handshake = null;

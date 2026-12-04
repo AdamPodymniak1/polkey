@@ -31,6 +31,8 @@ static const uint32_t INLINE_WAIT_MS = 120000;
 static const uint8_t BUSY_STATUS = 0x27;
 
 static FidoNfcSession *session = nullptr;
+static NfcLinkChannel *lineChannel = nullptr;
+static const uint32_t LINK_SEND_TIMEOUT_MS = 15000;
 static SemaphoreHandle_t stateLock = nullptr;
 static volatile NfcState currentState = NFC_STATE_OFF;
 static bool inFlight = false;
@@ -63,7 +65,14 @@ static void admitIfReady() {
 
 static size_t exchange(const uint8_t *apdu, size_t length, uint8_t *out, size_t outSize) {
     Locked guard;
-    size_t produced = session->handle(apdu, length, out, outSize);
+    bool selectsLink = nfcLinkIsSelect(apdu, length);
+    size_t produced = lineChannel->handle(apdu, length, out, outSize);
+    if (produced > 0) {
+        if (selectsLink) session->reset();
+        releaseSlotIfIdle();
+        return produced;
+    }
+    produced = session->handle(apdu, length, out, outSize);
     admitIfReady();
     releaseSlotIfIdle();
     return produced;
@@ -169,6 +178,7 @@ static void nfcTask(void *arg) {
         {
             Locked guard;
             session->reset();
+            lineChannel->deselect();
         }
         serveReader(chip, first, firstLength);
         NFC_LOG("reader gone\n");
@@ -180,16 +190,25 @@ void nfcStart() {
     if (taskHandle != nullptr || session != nullptr) return;
     uint8_t *requestStorage = (uint8_t *)malloc(FIDO_NFC_MAX_REQUEST);
     uint8_t *responseStorage = (uint8_t *)malloc(FIDO_NFC_MAX_RESPONSE);
+    uint8_t *inboundStorage = (uint8_t *)malloc(NFC_LINK_RING);
+    uint8_t *outboundStorage = (uint8_t *)malloc(NFC_LINK_RING);
     session = (FidoNfcSession *)malloc(sizeof(FidoNfcSession));
+    lineChannel = (NfcLinkChannel *)malloc(sizeof(NfcLinkChannel));
     stateLock = xSemaphoreCreateMutex();
-    if (requestStorage == nullptr || responseStorage == nullptr || session == nullptr || stateLock == nullptr) {
+    if (requestStorage == nullptr || responseStorage == nullptr || inboundStorage == nullptr || outboundStorage == nullptr ||
+        session == nullptr || lineChannel == nullptr || stateLock == nullptr) {
         free(requestStorage);
         free(responseStorage);
+        free(inboundStorage);
+        free(outboundStorage);
         free(session);
+        free(lineChannel);
         session = nullptr;
+        lineChannel = nullptr;
         return;
     }
     session = new (session) FidoNfcSession(requestStorage, FIDO_NFC_MAX_REQUEST, responseStorage, FIDO_NFC_MAX_RESPONSE);
+    lineChannel = new (lineChannel) NfcLinkChannel(inboundStorage, outboundStorage, NFC_LINK_RING);
     xTaskCreatePinnedToCore(nfcTask, "NfcTask", 8192, nullptr, 2, &taskHandle, 1);
 }
 
@@ -247,6 +266,51 @@ void nfcFinishRequest(uint32_t generation) {
     if (!session->ready()) fidoTransportFinish(FIDO_TRANSPORT_NFC);
 }
 
+size_t nfcLinkReceive(uint8_t *out, size_t capacity, uint32_t &generation) {
+    if (!nfcRunning() || lineChannel == nullptr) return 0;
+    Locked guard;
+    generation = lineChannel->generation();
+    return lineChannel->receive(out, capacity);
+}
+
+uint32_t nfcLinkGeneration() {
+    if (lineChannel == nullptr) return 0;
+    Locked guard;
+    return lineChannel->generation();
+}
+
+void nfcLinkClearOutbound() {
+    if (lineChannel == nullptr) return;
+    Locked guard;
+    lineChannel->clearOutbound();
+}
+
+bool nfcLinkSendLine(uint32_t generation, const char *data, size_t length) {
+    if (lineChannel == nullptr) return false;
+    size_t total = length + 1;
+    size_t offset = 0;
+    uint32_t started = millis();
+    while (offset < total) {
+        if (!nfcRunning()) return false;
+        {
+            Locked guard;
+            if (lineChannel->generation() != generation) return false;
+            uint8_t part[64];
+            while (offset < total) {
+                size_t size = total - offset < sizeof(part) ? total - offset : sizeof(part);
+                for (size_t i = 0; i < size; i++) part[i] = offset + i < length ? (uint8_t)data[offset + i] : (uint8_t)'\n';
+                size_t accepted = lineChannel->send(part, size);
+                offset += accepted;
+                if (accepted < size) break;
+            }
+        }
+        if (offset >= total) break;
+        if (millis() - started > LINK_SEND_TIMEOUT_MS) return false;
+        vTaskDelay(5 / portTICK_PERIOD_MS);
+    }
+    return true;
+}
+
 #else
 
 void nfcStart() {}
@@ -259,5 +323,15 @@ void nfcSendResponse(uint32_t generation, const uint8_t *data, size_t length) {
 void nfcSetKeepaliveStatus(uint8_t status) { (void)status; }
 bool nfcCancelRequested(uint32_t generation) { (void)generation; return false; }
 void nfcFinishRequest(uint32_t generation) { (void)generation; }
+size_t nfcLinkReceive(uint8_t *out, size_t capacity, uint32_t &generation) {
+    (void)out; (void)capacity; (void)generation;
+    return 0;
+}
+bool nfcLinkSendLine(uint32_t generation, const char *data, size_t length) {
+    (void)generation; (void)data; (void)length;
+    return false;
+}
+uint32_t nfcLinkGeneration() { return 0; }
+void nfcLinkClearOutbound() {}
 
 #endif

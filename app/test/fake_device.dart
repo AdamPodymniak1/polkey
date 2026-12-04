@@ -31,6 +31,8 @@ class FakeDevice implements LineTransport {
   @override
   final bool isBluetooth;
   @override
+  bool get isNfc => false;
+  @override
   String get label => 'fake';
 
   final StreamController<String> _lines = StreamController<String>();

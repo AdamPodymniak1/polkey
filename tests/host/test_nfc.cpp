@@ -1,4 +1,5 @@
 #include "CtapNfc.h"
+#include "NfcLink.h"
 #include "TransportArbiter.h"
 #include <cstdio>
 #include <cstring>
@@ -329,6 +330,129 @@ static void test_arbiter_keeps_nfc_exclusive_with_other_transports() {
     EXPECT(!arbiter.active(FIDO_TRANSPORT_NFC));
 }
 
+static Bytes linkSelect() {
+    Bytes aid(NFC_LINK_AID, NFC_LINK_AID + sizeof(NFC_LINK_AID));
+    return shortApdu(0x00, 0xA4, 0x04, 0x00, aid, 0);
+}
+
+struct LinkRig {
+    uint8_t inStore[512];
+    uint8_t outStore[512];
+    NfcLinkChannel channel;
+    LinkRig() : channel(inStore, outStore, sizeof(inStore)) {}
+    Bytes send(const Bytes &apdu) {
+        uint8_t out[NFC_LINK_CHUNK + 16];
+        size_t length = channel.handle(apdu.data(), apdu.size(), out, sizeof(out));
+        return Bytes(out, out + length);
+    }
+};
+
+static void test_link_select_and_deselect() {
+    LinkRig rig;
+    EXPECT(rig.send(shortApdu(0x80, 0x21, 0, 0, Bytes(), 0)).empty());
+    EXPECT(rig.send(linkSelect()) == Bytes({'P', 'L', 'K', '1', 0x90, 0x00}));
+    EXPECT(rig.channel.selected());
+    EXPECT(rig.send(shortApdu(0x00, 0xA4, 0x04, 0x00, Bytes({0xA0, 0, 0, 6, 0x47, 0x2F, 0, 1}), 0)).empty());
+    EXPECT(!rig.channel.selected());
+}
+
+static void test_link_write_reaches_the_firmware() {
+    LinkRig rig;
+    rig.send(linkSelect());
+    Bytes data = pattern(100);
+    EXPECT(rig.send(shortApdu(0x80, NFC_LINK_INS_WRITE, 0, 0, data)) == Bytes({0x90, 0x00}));
+    uint8_t got[200];
+    EXPECT(rig.channel.receive(got, sizeof(got)) == 100);
+    EXPECT(memcmp(got, data.data(), 100) == 0);
+    EXPECT(rig.channel.receive(got, sizeof(got)) == 0);
+}
+
+static void test_link_write_refuses_when_full_and_bad_lengths() {
+    LinkRig rig;
+    rig.send(linkSelect());
+    Bytes chunk = pattern(NFC_LINK_CHUNK);
+    EXPECT(rig.send(shortApdu(0x80, NFC_LINK_INS_WRITE, 0, 0, chunk)) == Bytes({0x90, 0x00}));
+    EXPECT(rig.send(shortApdu(0x80, NFC_LINK_INS_WRITE, 0, 0, chunk)) == Bytes({0x90, 0x00}));
+    EXPECT(rig.send(shortApdu(0x80, NFC_LINK_INS_WRITE, 0, 0, chunk)) == Bytes({0x69, 0x85}));
+    uint8_t got[NFC_LINK_CHUNK];
+    EXPECT(rig.channel.receive(got, sizeof(got)) == sizeof(got));
+    EXPECT(rig.send(shortApdu(0x80, NFC_LINK_INS_WRITE, 0, 0, chunk)) == Bytes({0x90, 0x00}));
+    Bytes oversize = pattern(NFC_LINK_CHUNK + 1);
+    EXPECT(rig.send(shortApdu(0x80, NFC_LINK_INS_WRITE, 0, 0, oversize)) == Bytes({0x67, 0x00}));
+    EXPECT(rig.send(Bytes({0x80, NFC_LINK_INS_WRITE, 0, 0, 0})) == Bytes({0x67, 0x00}));
+}
+
+static void test_link_read_returns_pieces_with_a_more_flag() {
+    LinkRig rig;
+    rig.send(linkSelect());
+    Bytes data = pattern(400);
+    EXPECT(rig.channel.send(data.data(), data.size()) == 400);
+    Bytes collected;
+    int reads = 0;
+    for (;;) {
+        Bytes reply = rig.send(shortApdu(0x80, NFC_LINK_INS_READ, 0, 0, Bytes(), 0));
+        EXPECT(reply.size() >= 3);
+        EXPECT(reply[reply.size() - 2] == 0x90 && reply[reply.size() - 1] == 0x00);
+        collected.insert(collected.end(), reply.begin() + 1, reply.end() - 2);
+        reads++;
+        if (reply[0] == 0) break;
+        EXPECT(reads < 10);
+    }
+    EXPECT(reads == 2);
+    EXPECT(collected == data);
+    Bytes empty = rig.send(shortApdu(0x80, NFC_LINK_INS_READ, 0, 0, Bytes(), 0));
+    EXPECT(empty == Bytes({0x00, 0x90, 0x00}));
+}
+
+static void test_link_send_is_bounded_by_the_ring() {
+    LinkRig rig;
+    Bytes data = pattern(600);
+    EXPECT(rig.channel.send(data.data(), data.size()) == 512);
+    EXPECT(rig.channel.send(data.data(), 1) == 0);
+}
+
+static void test_link_close_wipes_buffers_and_changes_generation() {
+    LinkRig rig;
+    rig.send(linkSelect());
+    uint32_t before = rig.channel.generation();
+    rig.send(shortApdu(0x80, NFC_LINK_INS_WRITE, 0, 0, pattern(10)));
+    rig.channel.send(pattern(20).data(), 20);
+    EXPECT(rig.send(shortApdu(0x80, NFC_LINK_INS_CLOSE, 0, 0, Bytes())) == Bytes({0x90, 0x00}));
+    EXPECT(rig.channel.generation() != before);
+    uint8_t got[64];
+    EXPECT(rig.channel.receive(got, sizeof(got)) == 0);
+    EXPECT(rig.send(shortApdu(0x80, NFC_LINK_INS_READ, 0, 0, Bytes(), 0)) == Bytes({0x00, 0x90, 0x00}));
+    for (size_t i = 0; i < sizeof(rig.inStore); i++) EXPECT(rig.inStore[i] == 0 && rig.outStore[i] == 0);
+}
+
+static void test_link_clear_outbound_keeps_the_generation() {
+    LinkRig rig;
+    rig.send(linkSelect());
+    uint32_t before = rig.channel.generation();
+    rig.channel.send(pattern(20).data(), 20);
+    rig.channel.clearOutbound();
+    EXPECT(rig.channel.generation() == before);
+    EXPECT(rig.send(shortApdu(0x80, NFC_LINK_INS_READ, 0, 0, Bytes(), 0)) == Bytes({0x00, 0x90, 0x00}));
+}
+
+static void test_link_unknown_commands_are_refused() {
+    LinkRig rig;
+    rig.send(linkSelect());
+    EXPECT(rig.send(shortApdu(0x80, 0x7E, 0, 0, Bytes())) == Bytes({0x6D, 0x00}));
+    EXPECT(rig.send(shortApdu(0x00, 0xB0, 0, 0, Bytes())) == Bytes({0x6D, 0x00}));
+}
+
+static void test_link_select_detection_is_exact() {
+    Bytes ok = linkSelect();
+    EXPECT(nfcLinkIsSelect(ok.data(), ok.size()));
+    Bytes wrong = ok;
+    wrong[5] = 0xA0;
+    EXPECT(!nfcLinkIsSelect(wrong.data(), wrong.size()));
+    Bytes truncated(ok.begin(), ok.begin() + 8);
+    EXPECT(!nfcLinkIsSelect(truncated.data(), truncated.size()));
+    EXPECT(!nfcLinkIsSelect(nullptr, 0));
+}
+
 int main() {
     RUN(test_select_answers_with_the_version_string);
     RUN(test_foreign_applet_is_refused_and_deselects);
@@ -351,6 +475,15 @@ int main() {
     RUN(test_unknown_instructions_are_refused);
     RUN(test_oversized_authenticator_answer_becomes_an_error);
     RUN(test_arbiter_keeps_nfc_exclusive_with_other_transports);
+    RUN(test_link_select_and_deselect);
+    RUN(test_link_write_reaches_the_firmware);
+    RUN(test_link_write_refuses_when_full_and_bad_lengths);
+    RUN(test_link_read_returns_pieces_with_a_more_flag);
+    RUN(test_link_send_is_bounded_by_the_ring);
+    RUN(test_link_close_wipes_buffers_and_changes_generation);
+    RUN(test_link_clear_outbound_keeps_the_generation);
+    RUN(test_link_unknown_commands_are_refused);
+    RUN(test_link_select_detection_is_exact);
     printf("%d passed, %d failed\n", passed, failed);
     return failed == 0 ? 0 : 1;
 }

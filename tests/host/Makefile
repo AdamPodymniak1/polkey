@@ -36,7 +36,7 @@ test_ble: test_ble.cpp ../../src/CtapBle.cpp ../../src/TransportArbiter.cpp ../.
 ble: test_ble
 	$(ASAN_ENV) ./test_ble
 
-test_nfc: test_nfc.cpp ../../src/CtapNfc.cpp ../../src/TransportArbiter.cpp ../../src/CborEngine.cpp ../../include/CtapNfc.h ../../include/TransportArbiter.h
+test_nfc: test_nfc.cpp ../../src/CtapNfc.cpp ../../src/NfcLink.cpp ../../include/NfcLink.h ../../src/TransportArbiter.cpp ../../src/CborEngine.cpp ../../include/CtapNfc.h ../../include/TransportArbiter.h
 	$(CXX) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
 nfc: test_nfc

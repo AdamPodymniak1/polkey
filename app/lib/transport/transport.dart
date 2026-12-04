@@ -1,5 +1,6 @@
 abstract class LineTransport {
   bool get isBluetooth;
+  bool get isNfc;
   String get label;
   Stream<String> get lines;
   Future<void> write(String line);

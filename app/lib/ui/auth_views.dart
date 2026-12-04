@@ -82,7 +82,7 @@ class _PinViewState extends State<PinView> {
   Widget build(BuildContext context) {
     final session = widget.session;
     final creating = session.phase == SessionPhase.newPin;
-    final blocked = creating && session.isBluetooth;
+    final blocked = creating && session.isWireless;
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
@@ -94,7 +94,7 @@ class _PinViewState extends State<PinView> {
             child: Text('Storage was modified outside the device. Only a factory reset is '
                 'possible (over USB).'),
           ),
-        if (session.storageTampered && !session.isBluetooth)
+        if (session.storageTampered && !session.isWireless)
           OutlinedButton(
             style: dangerButtonStyle(),
             onPressed: () async {

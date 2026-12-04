@@ -59,9 +59,14 @@ static bool interruptedByConflict = false;
 static uint32_t bleRequestGeneration = 0;
 static uint32_t nfcRequestGeneration = 0;
 
+static bool proximityPresence(uint32_t channel) {
+    return channel == FIDO_NFC_CHANNEL || (channel == FIDO_TUNNEL_CHANNEL && linkOwner() == LINK_NFC);
+}
+
 static String operationLabel(const char *operation) {
     bool wireless = currentTransport == FIDO_TRANSPORT_BLE ||
                     (currentTransport == FIDO_TRANSPORT_TUNNEL && linkOwner() == LINK_BLE);
+    if (currentTransport == FIDO_TRANSPORT_TUNNEL && linkOwner() == LINK_NFC) return String("NFC ") + operation;
     if (currentTransport == FIDO_TRANSPORT_NFC) return String("NFC ") + operation;
     return wireless ? String("BLE ") + operation : String(operation);
 }
@@ -1669,7 +1674,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
             free(responseBuffer);
             return;
         }
-        bool biometricVerified = channel == FIDO_NFC_CHANNEL || (pinVerified && consumeUvPresence(channel, mcTokenKind));
+        bool biometricVerified = proximityPresence(channel) || (pinVerified && consumeUvPresence(channel, mcTokenKind));
         bool biometricCanceled = false;
         FidoTouchGuard touchGuard(!biometricVerified);
         if (touchGuard.isRefused()) {
@@ -2462,7 +2467,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
             return;
         }
         if (optionUP || optionUV) {
-            if (channel == FIDO_NFC_CHANNEL) {
+            if (proximityPresence(channel)) {
                 biometricVerified = true;
             } else if (optionUP && pinVerified && consumeUvPresence(channel, gaTokenKind)) {
                 biometricVerified = true;

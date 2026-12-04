@@ -90,7 +90,7 @@ static void test_random_input_never_exceeds_the_limit() {
 }
 
 static void test_the_cable_always_takes_the_session() {
-    for (LinkId owner : {LINK_NONE, LINK_USB, LINK_BLE}) {
+    for (LinkId owner : {LINK_NONE, LINK_USB, LINK_BLE, LINK_NFC}) {
         EXPECT(managementMayClaim(LINK_USB, owner, true, true, 0));
     }
 }
@@ -103,6 +103,19 @@ static void test_bluetooth_takes_only_a_free_or_abandoned_session() {
     EXPECT(!managementMayClaim(LINK_BLE, LINK_USB, false, false, LINK_TAKEOVER_IDLE_MS - 1));
     EXPECT(managementMayClaim(LINK_BLE, LINK_USB, false, false, LINK_TAKEOVER_IDLE_MS));
     EXPECT(!managementMayClaim(LINK_NONE, LINK_NONE, false, false, 100000));
+}
+
+static void test_nfc_follows_the_rules_of_bluetooth() {
+    EXPECT(managementMayClaim(LINK_NFC, LINK_NONE, false, false, 0));
+    EXPECT(managementMayClaim(LINK_NFC, LINK_NFC, true, true, 0));
+    EXPECT(!managementMayClaim(LINK_NFC, LINK_USB, true, false, 100000));
+    EXPECT(!managementMayClaim(LINK_NFC, LINK_BLE, true, false, 100000));
+    EXPECT(managementMayClaim(LINK_NFC, LINK_BLE, false, false, LINK_TAKEOVER_IDLE_MS));
+    EXPECT(!managementMayClaim(LINK_NFC, LINK_BLE, false, true, 100000));
+    const char *usbOnly[] = {"FACTORY_RESET", "CREATE_PIN", "set_pin", "PROVISION_ATTESTATION"};
+    for (const char *command : usbOnly) EXPECT(!managementCommandAllowed(LINK_NFC, command));
+    const char *shared[] = {"VERIFY_PIN", "LIST_PASS", "BACKUP_EXPORT", "RESTART_SYSTEM"};
+    for (const char *command : shared) EXPECT(managementCommandAllowed(LINK_NFC, command));
 }
 
 static void test_destructive_setup_commands_need_the_cable() {
@@ -129,6 +142,7 @@ int main() {
     RUN(test_random_input_never_exceeds_the_limit);
     RUN(test_the_cable_always_takes_the_session);
     RUN(test_bluetooth_takes_only_a_free_or_abandoned_session);
+    RUN(test_nfc_follows_the_rules_of_bluetooth);
     RUN(test_destructive_setup_commands_need_the_cable);
     printf("\n%d assertions passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

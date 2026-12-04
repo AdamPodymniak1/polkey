@@ -8,6 +8,7 @@ import io.flutter.embedding.engine.FlutterEngine
 
 class MainActivity : FlutterActivity() {
     private var usb: UsbBridge? = null
+    private var nfc: NfcBridge? = null
     private var system: SystemBridge? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -19,13 +20,16 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         usb = UsbBridge(this, messenger)
+        nfc = NfcBridge(this, messenger)
         system = SystemBridge(this, messenger)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         usb?.dispose()
+        nfc?.dispose()
         system?.dispose()
         usb = null
+        nfc = null
         system = null
         super.cleanUpFlutterEngine(flutterEngine)
     }

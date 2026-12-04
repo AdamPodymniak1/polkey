@@ -68,6 +68,7 @@ static const unsigned long SERIAL_LINE_IDLE_MS = 2000;
 static const unsigned long BLE_LINE_IDLE_MS = 5000;
 static LineAssembler usbInput(MAX_SERIAL_LINE, SERIAL_LINE_IDLE_MS);
 static LineAssembler bleInput(MAX_SERIAL_LINE, BLE_LINE_IDLE_MS);
+static LineAssembler nfcInput(MAX_SERIAL_LINE, BLE_LINE_IDLE_MS);
 
 static bool readSerialLine(String &lineOut) {
     if (!Serial.available()) usbInput.expire(millis());
@@ -118,6 +119,35 @@ static bool readBleLine(String &lineOut) {
     }
 }
 
+static bool readNfcLine(String &lineOut) {
+    static uint8_t chunk[256];
+    static size_t used = 0;
+    static size_t filled = 0;
+    static uint32_t chunkGeneration = 0;
+    while (true) {
+        if (used == filled) {
+            uint32_t generation = chunkGeneration;
+            filled = nfcLinkReceive(chunk, sizeof(chunk), generation);
+            used = 0;
+            if (generation != chunkGeneration) {
+                chunkGeneration = generation;
+                nfcInput.reset();
+            }
+            if (filled == 0) {
+                nfcInput.expire(millis());
+                return false;
+            }
+        }
+        while (used < filled) {
+            if (nfcInput.push((char)chunk[used++], millis())) {
+                lineOut = nfcInput.line().c_str();
+                nfcInput.release();
+                return true;
+            }
+        }
+    }
+}
+
 static void endSerialSession(bool dropTunnel) {
     cancelPendingRelease();
     backupImportAbort();
@@ -131,12 +161,13 @@ static void endSerialSession(bool dropTunnel) {
 }
 
 static String sessionLabel(const char *operation) {
+    if (linkOwner() == LINK_NFC) return strstr(operation, "NFC") == NULL ? String("NFC ") + operation : String(operation);
     bool prefix = linkOwner() == LINK_BLE && strstr(operation, "BLE") == NULL;
     return prefix ? String("BLE ") + operation : String(operation);
 }
 
 static bool sessionLinkLost() {
-    return linkOwner() == LINK_BLE ? linkLost() : (bool)serialPortClosed;
+    return linkOwner() == LINK_BLE || linkOwner() == LINK_NFC ? linkLost() : (bool)serialPortClosed;
 }
 
 enum SerialTouchMode { SERIAL_TOUCH_MATCH, SERIAL_TOUCH_PRESENCE };
@@ -831,8 +862,9 @@ void cliTask(void *pvParameters) {
             }
         }
         if (linkLost()) {
+            bool nfcLinkSessionEnded = linkOwner() == LINK_NFC;
             endSerialSession(true);
-            showDisplayMessage(1, "BLE SESSION END", "", 0);
+            showDisplayMessage(1, nfcLinkSessionEnded ? "NFC SESSION END" : "BLE SESSION END", "", 0);
         }
         if (authenticated && currentCommandState == STATE_READY && millis() - sessionActivityMs > SESSION_IDLE_MS) {
             endSerialSession(false);
@@ -855,6 +887,10 @@ void cliTask(void *pvParameters) {
         if (readBleLine(line)) {
             handled = true;
             handleSessionLine(LINK_BLE, line);
+        }
+        if (readNfcLine(line)) {
+            handled = true;
+            handleSessionLine(LINK_NFC, line);
         }
         vTaskDelay((handled ? 10 : 50) / portTICK_PERIOD_MS);
     }

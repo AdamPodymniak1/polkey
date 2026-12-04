@@ -22,6 +22,8 @@ class UsbTransport implements LineTransport {
   final String label;
   @override
   bool get isBluetooth => false;
+  @override
+  bool get isNfc => false;
 
   final StreamController<String> _lines = StreamController<String>();
   final LineBuffer _buffer = LineBuffer();

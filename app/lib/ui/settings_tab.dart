@@ -72,7 +72,7 @@ class _SettingsTabState extends State<SettingsTab> {
       Text(switch (_passkeys) {
         PasskeyProviderState.enabled =>
           'Polkey is an enabled passkey provider. Supported browsers can register and sign in '
-              'with the key over Bluetooth or USB.',
+              'with the key over USB, Bluetooth or NFC.',
         PasskeyProviderState.disabled =>
           'Enable Polkey as a passkey provider to use the key for passkeys in supported browsers.',
         _ => 'Make sure Polkey is enabled as a passkey provider in the system settings. This '
@@ -294,13 +294,13 @@ class _SettingsTabState extends State<SettingsTab> {
           const SizedBox(height: 8),
           OutlinedButton(
               style: dangerButtonStyle(),
-              onPressed: session.isBluetooth
+              onPressed: session.isWireless
                   ? null
                   : () => _dangerous(
                       'Factory reset',
                       'This wipes ALL data and fingerprints.',
                       'FACTORY_RESET'),
-              child: Text(session.isBluetooth
+              child: Text(session.isWireless
                   ? 'Factory reset (USB only)'
                   : 'Factory reset (wipe all)')),
         ]),

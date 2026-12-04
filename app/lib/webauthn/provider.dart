@@ -263,10 +263,11 @@ class _Authorisation {
 }
 
 class PasskeyProvider {
-  PasskeyProvider(this.client, this.ui);
+  PasskeyProvider(this.client, this.ui, {this.pinOnly = false});
 
   final CtapClient client;
   final PasskeyUi ui;
+  final bool pinOnly;
 
   static PasskeyException translate(Object error) {
     if (error is PasskeyException) return error;
@@ -323,7 +324,7 @@ class PasskeyProvider {
     if (info.forcePinChange) {
       throw const PasskeyException('NotAllowedError', 'Change the PIN of the key first');
     }
-    if (info.builtInVerification && !usePin) {
+    if (info.builtInVerification && !usePin && !pinOnly) {
       if (!info.scopedTokens) return const _Authorisation(builtIn: true, fingerprint: true);
       ui.notice('Touch the fingerprint sensor of the key');
       final token = await client.verificationToken(permissions, rpId);
@@ -352,7 +353,7 @@ class PasskeyProvider {
       tried = authorisation.fingerprint;
       return await run(authorisation);
     } on CtapException catch (error) {
-      final attempted = tried || (info.builtInVerification && needed);
+      final attempted = tried || (info.builtInVerification && needed && !pinOnly);
       if (!attempted || !info.clientPin || !const [0x2b, 0x3c, 0x3f].contains(error.code)) {
         rethrow;
       }
@@ -457,7 +458,7 @@ class PasskeyProvider {
         if (requested.isNotEmpty) 6: requested,
       };
       _apply(parameters, {if (resident) 'rk': true}, authorisation, 8);
-      ui.notice('Confirm on the key');
+      if (!pinOnly) ui.notice('Confirm on the key');
       return client.command(0x01, parameters);
     });
 
@@ -563,7 +564,7 @@ class PasskeyProvider {
         parameters[4] = {'hmac-secret': secret!.input};
       }
       _apply(parameters, <String, bool>{}, authorisation, 6);
-      ui.notice('Confirm on the key');
+      if (!pinOnly) ui.notice('Confirm on the key');
       return client.command(0x02, parameters);
     });
 

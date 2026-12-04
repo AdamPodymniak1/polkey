@@ -2,8 +2,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 class SavedLink {
   const SavedLink(this.deviceId, this.name);
+  static const String nfcId = 'nfc';
   final String deviceId;
   final String name;
+  bool get isNfc => deviceId == nfcId;
 }
 
 class LinkStore {
