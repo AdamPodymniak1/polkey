@@ -163,6 +163,10 @@ bool loadAttestationPrivateKey(uint8_t privKeyOut[32]);
 bool saveAttestationPrivateKey(const uint8_t privKey[32]);
 String findCredentialIdByRpAndUser(const String &rpId, const String &userIdHex);
 bool deletePasskeyRecord(const String &credentialIdHex);
+static bool nfcAlgorithmFits(int algId) {
+    return algId == -7 || algId == -8;
+}
+
 bool verifyFidoPinHashInternal(const uint8_t pinHash16[16]);
 bool fidoEcdhSharedSecret(const uint8_t devicePriv32[32], const uint8_t peerXY64[64], uint8_t sharedOut32[32]);
 bool aesCbcZeroIvEncrypt(const uint8_t key32[32], const uint8_t *in, size_t len, uint8_t *out);
@@ -1412,6 +1416,8 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
                 else if (mapKey == 0x04) {
                     uint8_t arrType; uint64_t arrCount;
                     if (parser.readTypeAndValue(arrType, arrCount) && arrType == 4) {
+                        int nfcAlgId = 0;
+                        if (channel == FIDO_NFC_CHANNEL) selectedAlgId = 0;
                         bool foundDefault = false;
                         bool foundPQC = false;
                         bool foundES256 = false;
@@ -1435,6 +1441,14 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
                                     } else { parser.skipValue(); }
                                 }
 
+                                if (channel == FIDO_NFC_CHANNEL) {
+                                    if (!nfcAlgorithmFits(currentAlgId)) continue;
+                                    bool better = nfcAlgId == 0 || currentAlgId == defaultCryptoAlg ||
+                                                  (currentAlgId == -7 && nfcAlgId != defaultCryptoAlg);
+                                    if (better) nfcAlgId = currentAlgId;
+                                    selectedAlgId = nfcAlgId;
+                                    continue;
+                                }
                                 if (currentAlgId == defaultCryptoAlg) {
                                     selectedAlgId = defaultCryptoAlg;
                                     foundDefault = true;
@@ -1638,6 +1652,13 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
                     }
                 }
             }
+        }
+
+        if (channel == FIDO_NFC_CHANNEL && !nfcAlgorithmFits(selectedAlgId)) {
+            uint8_t err = 0x26;
+            sendCtapResponse(channel, CTAPHID_CBOR, &err, 1);
+            free(responseBuffer);
+            return;
         }
 
         fidoLogf("MC", "request accepted pinVerified=%d, waiting for user presence", pinVerified ? 1 : 0);
@@ -2333,6 +2354,7 @@ void FIDO2HIDDevice::processCborCommand(uint32_t channel, uint8_t* data, uint16_
                     String sBlob;
                     getPasskeyRecord(candidateHex, sRp, sUid, sName, sPriv, sAlg, level, sLb, sBlob);
                 }
+                if (channel == FIDO_NFC_CHANNEL && sAlg != 0 && !nfcAlgorithmFits(sAlg)) continue;
                 bool hidden = (level == 3 && !uvSatisfied) || (level == 2 && !uvSatisfied && allowCredentialCount == 0);
                 if (!hidden) visibleCreds.push_back(candidateHex);
             }

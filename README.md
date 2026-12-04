@@ -66,7 +66,7 @@ Polkey is an advanced, hardware-based cybersecurity multitool built on the ESP32
 ### NFC
 
 * **FIDO2/CTAP2 over NFC:** A PN532 module (SPI) makes the key readable by Windows 11 (PC/SC reader) and Android, whose sign-in dialogs offer USB and NFC keys. Own driver, no extra library; builds with `-nonfc` leave it out. Tested on hardware with an Android phone (Chrome, webauthn.io): registration and sign-in with a PIN. Windows with an NFC reader has not been tested yet.
-* **Limits of the chip:** The PN532 accepts frames of about 250 bytes only, so over NFC `getInfo` is shortened, registration uses attestation format `none`, and only `makeCredential`, `getAssertion`, `getInfo`, `clientPIN`, `getNextAssertion` and `selection` are served. Holding the phone to the reader counts as the touch (user presence) and the PIN is the verification; the fingerprint is not used over NFC.
+* **Limits of the chip:** The PN532 accepts frames of about 250 bytes only, so over NFC only ES256 and Ed25519 credentials work (RS256 and ML-DSA are refused on registration and skipped on sign-in; they still work over USB and Bluetooth), `getInfo` is shortened, registration uses attestation format `none`, and only `makeCredential`, `getAssertion`, `getInfo`, `clientPIN`, `getNextAssertion` and `selection` are served. Holding the phone to the reader counts as the touch (user presence) and the PIN is the verification; the fingerprint is not used over NFC.
 * **Use:** Keep the phone on the reader for the whole operation, including typing the PIN. The "no app can open this NFC tag" message of Android is harmless.
 
 
